@@ -15,7 +15,7 @@ A fast, fully offline screenshot tool for Windows 10/11: a Lightshot replacement
 
 ## Install
 
-Shelf is a single portable executable with no dependencies. Download the latest `shelf-mN.exe` from [Releases](https://github.com/ZhulinskiiDanil/shelf/releases) and run it; it lives in the system tray. Starting a newer build replaces the running one.
+Shelf is a single portable executable with no dependencies. Download the latest `shelf.exe` from [Releases](https://github.com/ZhulinskiiDanil/shelf/releases) and run it; it lives in the system tray. Starting a newer build replaces the running one.
 
 - Settings: tray → **Settings…** (or edit `%APPDATA%\Shelf\config.toml`; changes apply on save).
 - History: `%APPDATA%\Shelf\history\`. Log with timing metrics: `%APPDATA%\Shelf\logs\shelf.log`.
@@ -23,7 +23,7 @@ Shelf is a single portable executable with no dependencies. Download the latest 
 
 ## Hotkeys
 
-All hotkeys are defaults and can be changed in Settings, which also reports conflicts.
+All hotkeys are defaults and can be changed in Settings, which also reports conflicts. Every hotkey has a switch next to it: switched off, it is not registered at all.
 
 ### Global
 
@@ -41,9 +41,9 @@ All hotkeys are defaults and can be changed in Settings, which also reports conf
 | `Ctrl+Alt+K` | Toggle pressed-keys overlay | `ink.keys_toggle` |
 | `Ctrl+Alt+B` | Thinking board | `board.hotkey` |
 | Hold `Ctrl+Alt+V` | Dictation: record while held, text to the clipboard on release | `dictation.hold` |
-| `Ctrl+Alt+R` | Stop area recording | `record.stop` |
+| `Ctrl+Alt+R` | Stop area recording (a small bar under the recorded area also has pause / resume and stop buttons) | `record.stop` |
 | `Ctrl+Alt+X` | Toggle the clipboard chip (what was just copied, shown next to the cursor; a copied folder path stays put — click it to open the folder) | `clipboard_chip.toggle` |
-| `Ctrl+Shift+V` | Text history picker (type to filter, `Enter` pastes, `Shift+Enter` copies, `Ctrl+P` pins, `Del` deletes) | `text_history.picker` |
+| `Ctrl+Shift+V` | Text history picker (type to filter, `Enter` pastes, `Shift+Enter` copies, `Ctrl+P` pins, `Del` deletes). With `text_history.replace_win_v = true` it opens on `Win+V` instead of the Windows clipboard history | `text_history.picker` |
 | `Ctrl+Alt+P` | Pause / resume text history | `text_history.pause` |
 | `Ctrl+Alt+H` | After a background warning: replace the copied image with the redacted one | `redaction.hide_hotkey` |
 
@@ -51,9 +51,9 @@ All hotkeys are defaults and can be changed in Settings, which also reports conf
 
 | Keys | Action |
 |---|---|
-| Drag · click · double click | Select area · select the window under the cursor · select the whole monitor |
+| Drag · click · double click | Select area · select the window under the cursor · select the whole monitor (double click the selection again to return to its previous size) |
 | `C` · `Shift+C` (before selecting) | Eyedropper: copy the colour under the cursor as `#RRGGBB` · `rgb(r, g, b)` |
-| `Q` · `F` · `V` (or the shape panel) | Rectangle · lasso (free-form; outside becomes transparent) · editable points: drag a point, drag an edge midpoint to add one, right-click a point to remove it, drag inside to move |
+| `Q` · `F` · `V` (or the side panel) | Rectangle · lasso (free-form; outside becomes transparent) · editable points: drag a point, drag an edge midpoint to add one, right-click a point to remove it, drag inside to move |
 | Drag edges, corners, inside | Resize / move the selection |
 | `←` `↑` `→` `↓` (`Shift` ×10) | Nudge the selection by 1 px |
 | `Ctrl+C` | Copy image and close |
@@ -61,12 +61,14 @@ All hotkeys are defaults and can be changed in Settings, which also reports conf
 | `Ctrl+S` · `Ctrl+Shift+S` | Quick save to the configured folder · save as… |
 | `Ctrl+D` | Attach the file to the cursor; click to drop (`Esc` cancels) |
 | `Ctrl+T` | Recognize text (OCR) and copy it |
-| `Ctrl+R` | Record the selected area to MP4 |
-| `Ctrl+L` | Scrolling (long) screenshot of the selection: scroll yourself, then `Ctrl+C` copies the result or `Enter` opens it for markup (`scroll_capture.key`, `scroll_capture.mode`) |
+| `Ctrl+R` (or the side panel) | Record the selected area to MP4 |
+| `Ctrl+L` (or the side panel, which lets you pick one of four scroll directions first) | Scrolling (long) screenshot of the selection: scroll yourself, then `Ctrl+C` copies the result or `Enter` opens it for markup (`scroll_capture.key`, `scroll_capture.mode`, `scroll_capture.direction`) |
 | `Ctrl+P` | Check for personal data (OCR): click a box to keep it, `Enter` hides the rest, `Esc` cancels (`redaction.key`) |
 | `Esc`, right click | Cancel |
 | `P` `L` `A` `R` `E` `M` `T` `B` `N` | Pen, line, arrow, rectangle, ellipse, marker, text, pixelate, numbered marker (`[tools]`) |
-| `1`–`8` · `[` `]`, mouse wheel | Color · stroke width |
+| `1`–`8` (or the colour drop-down) · `[` `]`, mouse wheel | Color · stroke width (an outline shows the new size) |
+| `F` with a drawing tool active | Resize the brush like in Blender: move the mouse, click to confirm, `Esc` / right click to cancel |
+| Graphics tablet pen | Pen and marker follow pressure (width and opacity); needs Windows Ink enabled in the tablet driver |
 | `Shift` while drawing | Snap to 45° / square / circle |
 | `Ctrl+Z` · `Ctrl+Y` | Undo · redo markup |
 | `Enter`, `Esc` · `Shift+Enter` (text tool) | Finish text · new line |
@@ -76,7 +78,7 @@ All hotkeys are defaults and can be changed in Settings, which also reports conf
 | Keys | Action |
 |---|---|
 | Click, `Ctrl`/`Shift`+click, `Ctrl+A`, arrows | Select |
-| Drag | Drag files out (the shelf closes after a drop) |
+| Drag | Drag files out (the shelf hides while you drag and closes after a drop) |
 | `Ctrl+C` · `Ctrl+Shift+C` · `T` | Copy image (recordings and GIFs: as a file) · copy quoted paths · copy text (OCR) |
 | `R` | Check the capture for personal data and redact it |
 | `G` | Convert the selected recording to a GIF (added to the shelf and copied as a file) |
@@ -96,7 +98,7 @@ All hotkeys are defaults and can be changed in Settings, which also reports conf
 
 | Keys | Action |
 |---|---|
-| Same tool, color and width keys as capture mode; `Ctrl+Z` · `Ctrl+Y` | Draw · undo · redo |
+| Same tool, color and width keys as capture mode (pen pressure too); `Ctrl+Z` · `Ctrl+Y` | Draw · undo · redo |
 | Middle button drag, `Space`+drag | Pan |
 | `Esc` | Save to the shelf (if not empty) and close |
 
