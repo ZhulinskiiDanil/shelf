@@ -18,6 +18,15 @@ pub struct Image {
 }
 
 static PENDING_PNG: Mutex<Option<std::sync::Arc<Image>>> = Mutex::new(None);
+/// The pending PNG keeps its alpha channel (free-form selection).
+static PENDING_ALPHA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Like `set_image`, but the PNG format keeps transparency.
+pub fn set_image_alpha(owner: HWND, img: std::sync::Arc<Image>) -> bool {
+    let ok = set_image(owner, img);
+    PENDING_ALPHA.store(true, std::sync::atomic::Ordering::Relaxed);
+    ok
+}
 
 fn png_format() -> u32 {
     unsafe { RegisterClipboardFormatW(w!("PNG")) }
@@ -84,6 +93,7 @@ pub fn set_image(owner: HWND, img: std::sync::Arc<Image>) -> bool {
         let _ = EmptyClipboard();
         let ok = SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(dib.0))).is_ok();
         *PENDING_PNG.lock().unwrap() = Some(img);
+        PENDING_ALPHA.store(false, std::sync::atomic::Ordering::Relaxed);
         let _ = SetClipboardData(png_format(), None);
         let _ = CloseClipboard();
         ok
@@ -111,7 +121,7 @@ pub fn render_format(fmt: u32) {
         return;
     }
     let Some(img) = PENDING_PNG.lock().unwrap().clone() else { return };
-    let png = crate::imageio::encode_png(&img, png::Compression::Fast);
+    let png = if PENDING_ALPHA.load(std::sync::atomic::Ordering::Relaxed) { crate::imageio::encode_png_rgba(&img, png::Compression::Fast) } else { crate::imageio::encode_png(&img, png::Compression::Fast) };
     if let Some(h) = global_from(&[&png]) {
         unsafe {
             let _ = SetClipboardData(fmt, Some(HANDLE(h.0)));

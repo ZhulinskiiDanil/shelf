@@ -183,6 +183,8 @@ pub fn toolbar(rt: &ID2D1RenderTarget, res: &Res, rects: &[Rect], o: (i32, i32),
     panel(rt, D2D_RECT_F { left: all.left - pad, top: all.top - pad, right: all.right + pad, bottom: all.bottom + pad }, 10.0 * scale, scale);
     let (Some(white), Some(muted), Some(accent), Some(hov)) = (brush(rt, TEXT, 1.0), brush(rt, MUTED, 0.55), brush(rt, ACCENT, 1.0), brush(rt, 0xFFFFFF, 0.10)) else { return };
     let mut tip: Option<(String, D2D_RECT_F)> = None;
+    // One button after the tools: the current colour, which opens the palette (`palette`).
+    let compact = rects.len() == annot::TOOLS.len() + 1;
     unsafe {
         for (i, r) in rects.iter().enumerate() {
             let d = f(r);
@@ -197,7 +199,9 @@ pub fn toolbar(rt: &ID2D1RenderTarget, res: &Res, rects: &[Rect], o: (i32, i32),
                 let fg = if dimmed.contains(&tool) { &muted } else { &white };
                 icon(rt, res, tool, d, fg, scale);
                 if hovered {
-                    tip = Some((format!("{}  ·  {}", tool_name(tool), tool_key(tool)), d));
+                    // A tool whose key is switched off has only its name.
+                    let key = tool_key(tool);
+                    tip = Some((if key.is_empty() { tool_name(tool).to_string() } else { format!("{}  ·  {key}", tool_name(tool)) }, d));
                 }
             } else {
                 if i == annot::TOOLS.len() {
@@ -205,19 +209,19 @@ pub fn toolbar(rt: &ID2D1RenderTarget, res: &Res, rects: &[Rect], o: (i32, i32),
                     let x = d.left - 3.0 * scale;
                     rt.DrawLine(Vector2::new(x, d.top + 7.0 * scale), Vector2::new(x, d.bottom - 7.0 * scale), &hov, 1.0 * scale, None);
                 }
-                let c = annot::PALETTE[i - annot::TOOLS.len()];
-                let center = Vector2::new((d.left + d.right) / 2.0, (d.top + d.bottom) / 2.0);
-                let rad = if hovered { 7.5 } else { 6.5 } * scale;
-                if c == color {
-                    let ring = D2D1_ELLIPSE { point: center, radiusX: 10.0 * scale, radiusY: 10.0 * scale };
-                    rt.DrawEllipse(&ring, &white, 1.6 * scale, None);
-                }
-                if let Some(b) = brush(rt, c, 1.0) {
-                    rt.FillEllipse(&D2D1_ELLIPSE { point: center, radiusX: rad, radiusY: rad }, &b);
-                }
-                // Hairline so black and white dots read on any panel.
-                if let Some(b) = brush(rt, 0xFFFFFF, 0.28) {
-                    rt.DrawEllipse(&D2D1_ELLIPSE { point: center, radiusX: rad, radiusY: rad }, &b, 1.0, None);
+                if compact {
+                    if hovered {
+                        rt.FillRoundedRectangle(&rr(inner, 7.0 * scale), &hov);
+                        tip = Some(("Цвет  ·  1–8".to_string(), d));
+                    }
+                    swatch(rt, d, color, false, false, scale);
+                    // Small chevron: the button opens a list.
+                    let (cx, cy) = (d.right - 7.0 * scale, d.bottom - 8.0 * scale);
+                    rt.DrawLine(Vector2::new(cx - 2.5 * scale, cy - 1.2 * scale), Vector2::new(cx, cy + 1.2 * scale), &white, 1.2 * scale, &res.stroke_round);
+                    rt.DrawLine(Vector2::new(cx, cy + 1.2 * scale), Vector2::new(cx + 2.5 * scale, cy - 1.2 * scale), &white, 1.2 * scale, &res.stroke_round);
+                } else {
+                    let c = annot::PALETTE[i - annot::TOOLS.len()];
+                    swatch(rt, d, c, c == color, hovered, scale);
                 }
             }
         }
@@ -229,6 +233,105 @@ pub fn toolbar(rt: &ID2D1RenderTarget, res: &Res, rects: &[Rect], o: (i32, i32),
         let above = all.top - pad - th - 6.0 * scale;
         let y = if above > 0.0 { above } else { all.bottom + pad + 6.0 * scale };
         pill(rt, res, &text, x, y, scale, TEXT);
+    }
+}
+
+/// Scroll directions in `stitch::Dir::ALL` order.
+pub const DIRS: [&str; 4] = ["Вниз", "Вверх", "Вправо", "Влево"];
+
+/// The direction list of the long-screenshot button: four arrows in a row.
+pub fn dir_menu(rt: &ID2D1RenderTarget, res: &Res, rects: &[Rect], o: (i32, i32), hover: (i32, i32), scale: f32) {
+    let (Some(a), Some(z)) = (rects.first(), rects.last()) else { return };
+    let f = |r: &Rect| D2D_RECT_F { left: (r.l - o.0) as f32, top: (r.t - o.1) as f32, right: (r.r - o.0) as f32, bottom: (r.b - o.1) as f32 };
+    let pad = 4.0 * scale;
+    let all = f(&Rect::new(a.l, a.t, z.r, z.b));
+    panel(rt, D2D_RECT_F { left: all.left - pad, top: all.top - pad, right: all.right + pad, bottom: all.bottom + pad }, 10.0 * scale, scale);
+    let (Some(white), Some(hov)) = (brush(rt, TEXT, 1.0), brush(rt, 0xFFFFFF, 0.10)) else { return };
+    // Unit vectors: down, up, right, left.
+    let units = [(0.0, 1.0), (0.0, -1.0), (1.0, 0.0), (-1.0, 0.0)];
+    let mut tip = None;
+    unsafe {
+        for (i, r) in rects.iter().enumerate().take(4) {
+            let d = f(r);
+            if r.contains(hover.0, hover.1) {
+                let inner = D2D_RECT_F { left: d.left + 2.0 * scale, top: d.top + 2.0 * scale, right: d.right - 2.0 * scale, bottom: d.bottom - 2.0 * scale };
+                rt.FillRoundedRectangle(&rr(inner, 7.0 * scale), &hov);
+                tip = Some((format!("Прокрутка: {}", DIRS[i].to_lowercase()), d));
+            }
+            let (cx, cy) = ((d.left + d.right) / 2.0, (d.top + d.bottom) / 2.0);
+            let (ux, uy): (f32, f32) = units[i];
+            let (len, head, w) = (6.0 * scale, 4.0 * scale, 1.6 * scale);
+            let tipp = Vector2::new(cx + ux * len, cy + uy * len);
+            rt.DrawLine(Vector2::new(cx - ux * len, cy - uy * len), tipp, &white, w, &res.stroke_round);
+            // Head: two strokes back from the tip, 45° either side.
+            for side in [-1.0f32, 1.0] {
+                let back = Vector2::new(tipp.X - ux * head + uy * head * side, tipp.Y - uy * head + ux * head * side);
+                rt.DrawLine(tipp, back, &white, w, &res.stroke_round);
+            }
+        }
+    }
+    if let Some((text, d)) = tip {
+        let (tw, th) = pill_size(res, &text, scale);
+        let x = ((d.left + d.right) / 2.0 - tw / 2.0).max(0.0);
+        let above = all.top - pad - th - 6.0 * scale;
+        let y = if above > 0.0 { above } else { all.bottom + pad + 6.0 * scale };
+        pill(rt, res, &text, x, y, scale, TEXT);
+    }
+}
+
+/// A colour dot centred in `d`; `current` adds a white ring.
+fn swatch(rt: &ID2D1RenderTarget, d: D2D_RECT_F, c: u32, current: bool, hovered: bool, scale: f32) {
+    let center = Vector2::new((d.left + d.right) / 2.0, (d.top + d.bottom) / 2.0);
+    let rad = if hovered { 7.5 } else { 6.5 } * scale;
+    unsafe {
+        if current {
+            if let Some(w) = brush(rt, TEXT, 1.0) {
+                let ring = D2D1_ELLIPSE { point: center, radiusX: 10.0 * scale, radiusY: 10.0 * scale };
+                rt.DrawEllipse(&ring, &w, 1.6 * scale, None);
+            }
+        }
+        if let Some(b) = brush(rt, c, 1.0) {
+            rt.FillEllipse(&D2D1_ELLIPSE { point: center, radiusX: rad, radiusY: rad }, &b);
+        }
+        // Hairline so black and white dots read on any panel.
+        if let Some(b) = brush(rt, 0xFFFFFF, 0.28) {
+            rt.DrawEllipse(&D2D1_ELLIPSE { point: center, radiusX: rad, radiusY: rad }, &b, 1.0, None);
+        }
+    }
+}
+
+/// The colour drop-down of the capture toolbar: `rects` are the swatches in `annot::PALETTE` order.
+pub fn palette(rt: &ID2D1RenderTarget, rects: &[Rect], o: (i32, i32), color: u32, hover: (i32, i32), scale: f32) {
+    let Some(a) = rects.first() else { return };
+    let all = rects.iter().fold(*a, |u, r| Rect::new(u.l.min(r.l), u.t.min(r.t), u.r.max(r.r), u.b.max(r.b)));
+    let f = |r: &Rect| D2D_RECT_F { left: (r.l - o.0) as f32, top: (r.t - o.1) as f32, right: (r.r - o.0) as f32, bottom: (r.b - o.1) as f32 };
+    let pad = 4.0 * scale;
+    let d = f(&all);
+    panel(rt, D2D_RECT_F { left: d.left - pad, top: d.top - pad, right: d.right + pad, bottom: d.bottom + pad }, 10.0 * scale, scale);
+    for (r, &c) in rects.iter().zip(annot::PALETTE.iter()) {
+        swatch(rt, f(r), c, c == color, r.contains(hover.0, hover.1), scale);
+    }
+}
+
+/// Brush-size preview at the cursor (shown while the wheel changes the width): an outline
+/// of the size the tool will draw with. `caret` = (width, height) for text instead of a circle.
+pub fn size_hint(rt: &ID2D1RenderTarget, x: f32, y: f32, diameter: f32, caret: Option<(f32, f32)>, scale: f32) {
+    let (Some(dark), Some(light)) = (brush(rt, 0, 0.75), brush(rt, 0xFFFFFF, 1.0)) else { return };
+    let w = (1.2 * scale).max(1.0);
+    unsafe {
+        match caret {
+            Some((cw, ch)) => {
+                let r = D2D_RECT_F { left: x, top: y, right: x + cw, bottom: y + ch };
+                rt.DrawRectangle(&r, &dark, w * 3.0, None);
+                rt.DrawRectangle(&r, &light, w, None);
+            }
+            None => {
+                let rad = (diameter / 2.0).max(1.0);
+                let e = D2D1_ELLIPSE { point: Vector2::new(x, y), radiusX: rad, radiusY: rad };
+                rt.DrawEllipse(&e, &dark, w * 3.0, None);
+                rt.DrawEllipse(&e, &light, w, None);
+            }
+        }
     }
 }
 
@@ -245,5 +348,208 @@ pub fn handle(rt: &ID2D1RenderTarget, x: f32, y: f32, scale: f32) {
         if let Some(b) = brush(rt, ACCENT, 1.0) {
             rt.DrawEllipse(&D2D1_ELLIPSE { point: Vector2::new(x, y), radiusX: r, radiusY: r }, &b, 1.5 * scale, None);
         }
+    }
+}
+
+/// UTF-16 ranges of the keys in a hint like "Ctrl+C — копировать · Del — удалить":
+/// in each `·`-separated part, the text before " — ".
+pub fn key_spans(text: &str) -> Vec<(u32, u32)> {
+    let mut spans = Vec::new();
+    let mut pos = 0u32;
+    for (i, part) in text.split('·').enumerate() {
+        if i > 0 {
+            pos += 1; // the '·'
+        }
+        if let Some(k) = part.find(" — ") {
+            let lead = part.len() - part.trim_start().len();
+            let key = &part[lead..k];
+            let start = pos + part[..lead].encode_utf16().count() as u32;
+            spans.push((start, key.encode_utf16().count() as u32));
+        }
+        pos += part.encode_utf16().count() as u32;
+    }
+    spans
+}
+
+/// Draws a key hint line: keys in semibold and brighter than their descriptions.
+pub fn hint(rt: &ID2D1RenderTarget, dw: &IDWriteFactory, fmt: &IDWriteTextFormat, text: &str, r: D2D_RECT_F, base: &ID2D1SolidColorBrush) {
+    use windows::core::Interface;
+    let u: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        let Ok(layout) = dw.CreateTextLayout(&u, fmt, r.right - r.left, r.bottom - r.top) else { return };
+        let key = brush(rt, TEXT, 1.0);
+        for (start, length) in key_spans(text) {
+            let range = DWRITE_TEXT_RANGE { startPosition: start, length };
+            let _ = layout.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, range);
+            if let Some(k) = &key {
+                if let Ok(unk) = k.cast::<windows::core::IUnknown>() {
+                    let _ = layout.SetDrawingEffect(&unk, range);
+                }
+            }
+        }
+        rt.DrawTextLayout(Vector2::new(r.left, r.top), &layout, base, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_in_hints() {
+        let t = "Enter, Ctrl+C — копировать   ·   перетащите наружу   ·   Del — удалить";
+        let s = key_spans(t);
+        let u: Vec<u16> = t.encode_utf16().collect();
+        let get = |(a, l): (u32, u32)| String::from_utf16(&u[a as usize..(a + l) as usize]).unwrap();
+        assert_eq!(s.len(), 2);
+        assert_eq!(get(s[0]), "Enter, Ctrl+C");
+        assert_eq!(get(s[1]), "Del");
+        let s = key_spans("Enter — вставить · Shift+Enter — в буфер");
+        let u2: Vec<u16> = "Enter — вставить · Shift+Enter — в буфер".encode_utf16().collect();
+        assert_eq!(String::from_utf16(&u2[s[1].0 as usize..(s[1].0 + s[1].1) as usize]).unwrap(), "Shift+Enter");
+        assert!(key_spans("Выбрано: 2").is_empty());
+    }
+}
+
+/// Selection shape buttons (rectangle, lasso, editable points), a separate small panel.
+pub const SHAPES: [(&str, &str); 3] = [("Прямоугольник", "Q"), ("Лассо", "F"), ("Точки фигуры", "V")];
+
+fn shape_icon(rt: &ID2D1RenderTarget, res: &Res, i: usize, r: D2D_RECT_F, fg: &ID2D1SolidColorBrush, scale: f32) {
+    let k = scale * 1.15;
+    let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+    let p = |x: f32, y: f32| Vector2::new(cx + (x - 8.0) * k, cy + (y - 8.0) * k);
+    let w = 1.5 * scale;
+    let st = &res.stroke_round;
+    unsafe {
+        match i {
+            0 => {
+                // Dashed-looking rectangle: corners only.
+                for (a, b, c) in [((2.5, 6.0), (2.5, 3.0), (5.5, 3.0)), ((10.5, 3.0), (13.5, 3.0), (13.5, 6.0)), ((13.5, 10.0), (13.5, 13.0), (10.5, 13.0)), ((5.5, 13.0), (2.5, 13.0), (2.5, 10.0))] {
+                    rt.DrawLine(p(a.0, a.1), p(b.0, b.1), fg, w, st);
+                    rt.DrawLine(p(b.0, b.1), p(c.0, c.1), fg, w, st);
+                }
+            }
+            1 => {
+                // Lasso loop with a tail.
+                let pts: Vec<Vector2> = (0..=24).map(|j| { let t = j as f32 / 24.0 * std::f32::consts::TAU; p(8.5 + 5.5 * t.cos(), 6.5 + 3.8 * t.sin()) }).collect();
+                for s in pts.windows(2) {
+                    rt.DrawLine(s[0], s[1], fg, w, st);
+                }
+                rt.DrawLine(p(5.0, 9.5), p(4.0, 12.0), fg, w, st);
+                rt.DrawLine(p(4.0, 12.0), p(6.0, 14.0), fg, w, st);
+            }
+            _ => {
+                // Polygon with vertex dots.
+                let v = [p(3.0, 5.0), p(10.0, 2.5), p(13.5, 9.0), p(7.0, 13.5)];
+                for j in 0..4 {
+                    rt.DrawLine(v[j], v[(j + 1) % 4], fg, w * 0.8, st);
+                }
+                for c in v {
+                    rt.FillEllipse(&D2D1_ELLIPSE { point: c, radiusX: 2.1 * scale, radiusY: 2.1 * scale }, fg);
+                }
+            }
+        }
+    }
+}
+
+/// State of the two action buttons that follow the shapes in the side panel.
+pub struct SideActions<'a> {
+    /// A recording is running: the record button stops it.
+    pub recording: bool,
+    /// Key that starts a long screenshot, for the tooltip ("" = none).
+    pub scroll_key: &'a str,
+    /// The direction list of the long-screenshot button is open.
+    pub menu_open: bool,
+}
+
+/// Index of the action buttons in the side panel, after the three shapes.
+pub const SIDE_RECORD: usize = 3;
+pub const SIDE_SCROLL: usize = 4;
+
+/// Record / stop, and "long screenshot".
+fn action_icon(rt: &ID2D1RenderTarget, res: &Res, i: usize, r: D2D_RECT_F, fg: &ID2D1SolidColorBrush, side: &SideActions, scale: f32) {
+    let k = scale * 1.15;
+    let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+    let p = |x: f32, y: f32| Vector2::new(cx + (x - 8.0) * k, cy + (y - 8.0) * k);
+    let w = 1.5 * scale;
+    let st = &res.stroke_round;
+    unsafe {
+        if i == SIDE_RECORD {
+            let Some(red) = brush(rt, 0xE53935, 1.0) else { return };
+            if side.recording {
+                let (a, b) = (p(3.5, 3.5), p(12.5, 12.5));
+                rt.FillRoundedRectangle(&rr(D2D_RECT_F { left: a.X, top: a.Y, right: b.X, bottom: b.Y }, 2.0 * scale), &red);
+            } else {
+                rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx, cy), radiusX: 5.5 * k, radiusY: 5.5 * k }, &red);
+            }
+        } else {
+            // A tall page with an arrow running down it.
+            let (a, b) = (p(3.5, 1.5), p(12.5, 14.5));
+            rt.DrawRoundedRectangle(&rr(D2D_RECT_F { left: a.X, top: a.Y, right: b.X, bottom: b.Y }, 1.8 * scale), fg, w, None);
+            rt.DrawLine(p(8.0, 4.5), p(8.0, 11.5), fg, w, st);
+            rt.DrawLine(p(5.6, 9.1), p(8.0, 11.5), fg, w, st);
+            rt.DrawLine(p(8.0, 11.5), p(10.4, 9.1), fg, w, st);
+        }
+    }
+}
+
+/// Draws the shape panel; `active` per shape button. With more than three rects the
+/// rest are the action buttons (`SIDE_RECORD`, `SIDE_SCROLL`).
+#[allow(clippy::too_many_arguments)]
+pub fn shape_bar(rt: &ID2D1RenderTarget, res: &Res, rects: &[Rect], o: (i32, i32), active: [bool; 3], hover: (i32, i32), scale: f32, side: &SideActions) {
+    let (Some(a), Some(z)) = (rects.first(), rects.last()) else { return };
+    let f = |r: &Rect| D2D_RECT_F { left: (r.l - o.0) as f32, top: (r.t - o.1) as f32, right: (r.r - o.0) as f32, bottom: (r.b - o.1) as f32 };
+    let pad = 4.0 * scale;
+    let all = f(&Rect::new(a.l, a.t, z.r, z.b));
+    panel(rt, D2D_RECT_F { left: all.left - pad, top: all.top - pad, right: all.right + pad, bottom: all.bottom + pad }, 10.0 * scale, scale);
+    let (Some(white), Some(accent), Some(hov)) = (brush(rt, TEXT, 1.0), brush(rt, ACCENT, 1.0), brush(rt, 0xFFFFFF, 0.10)) else { return };
+    let mut tip = None;
+    unsafe {
+        for (i, r) in rects.iter().enumerate() {
+            let d = f(r);
+            let inner = D2D_RECT_F { left: d.left + 2.0 * scale, top: d.top + 2.0 * scale, right: d.right - 2.0 * scale, bottom: d.bottom - 2.0 * scale };
+            let hovered = r.contains(hover.0, hover.1);
+            let on = if i < 3 { active[i] } else { i == SIDE_SCROLL && side.menu_open };
+            if on {
+                rt.FillRoundedRectangle(&rr(inner, 7.0 * scale), &accent);
+            } else if hovered {
+                rt.FillRoundedRectangle(&rr(inner, 7.0 * scale), &hov);
+            }
+            if i < 3 {
+                shape_icon(rt, res, i, d, &white, scale);
+            } else {
+                if i == SIDE_RECORD {
+                    // Divider between the shapes and the actions.
+                    let y = d.top - (d.top - f(&rects[i - 1]).bottom) / 2.0;
+                    rt.DrawLine(Vector2::new(d.left + 7.0 * scale, y), Vector2::new(d.right - 7.0 * scale, y), &hov, 1.0 * scale, None);
+                }
+                action_icon(rt, res, i, d, &white, side, scale);
+            }
+            if hovered && !side.menu_open {
+                let text = match i {
+                    SIDE_RECORD if side.recording => "Остановить запись".to_string(),
+                    SIDE_RECORD => "Запись области  ·  Ctrl+R".to_string(),
+                    SIDE_SCROLL if side.scroll_key.is_empty() => "Длинный скриншот".to_string(),
+                    SIDE_SCROLL => format!("Длинный скриншот  ·  {}", side.scroll_key),
+                    _ => format!("{}  ·  {}", SHAPES[i].0, SHAPES[i].1),
+                };
+                tip = Some((text, d));
+            }
+        }
+    }
+    if let Some((text, d)) = tip {
+        let (tw, th) = pill_size(res, &text, scale);
+        if rects.len() > 1 && a.l == z.l {
+            // Vertical bar (beside the selection): the tooltip goes to its free side.
+            let right = all.right + pad + 6.0 * scale;
+            let fits = unsafe { right + tw <= rt.GetSize().width };
+            let x = if fits { right } else { all.left - pad - 6.0 * scale - tw };
+            pill(rt, res, &text, x.max(0.0), (d.top + d.bottom) / 2.0 - th / 2.0, scale, TEXT);
+            return;
+        }
+        let x = (d.left + d.right) / 2.0 - tw / 2.0;
+        let above = all.top - pad - th - 6.0 * scale;
+        let y = if above > 0.0 { above } else { all.bottom + pad + 6.0 * scale };
+        pill(rt, res, &text, x.max(0.0), y, scale, TEXT);
     }
 }

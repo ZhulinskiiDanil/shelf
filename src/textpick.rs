@@ -345,7 +345,9 @@ impl Picker {
                         let meta = format!("{} · {} · {} симв.{}{fields}", ago(e.time), if e.source.is_empty() { "—" } else { &e.source }, e.text.chars().count(), if lines > 1 { format!(" · {lines} стр.") } else { String::new() });
                         text(&meta, &f11, D2D_RECT_F { left: pad, top: y + 23.0 * s, right: w - pad, bottom: y + 40.0 * s }, &dim);
                     }
-                    text("Enter — вставить · Shift+Enter — в буфер · Ctrl+P — закрепить · Del — удалить", &f11, D2D_RECT_F { left: pad, top: h - 22.0 * s, right: w, bottom: h }, &dim);
+                    if let (Some(f), Some(d)) = (&f11, &dim) {
+                        crate::ui::hint(&rt, &self.dw, f, "Enter — вставить · Shift+Enter — в буфер · Ctrl+P — закрепить · Del — удалить", D2D_RECT_F { left: pad, top: h - 22.0 * s, right: w, bottom: h }, d);
+                    }
                 }
                 Mode::Form { template, fields, cur } => {
                     text("Шаблон — заполните поля", &fmt(14.0, false), D2D_RECT_F { left: pad, top: 11.0 * s, right: w - pad, bottom: 40.0 * s }, &main);
@@ -362,7 +364,9 @@ impl Picker {
                     let preview = texthist::fill_template(template, fields);
                     let first = preview.lines().next().unwrap_or("");
                     text(&crate::clipkind::clip_chars(first, 80), &fmt(12.0, true), D2D_RECT_F { left: pad, top: h - 48.0 * s, right: w - pad, bottom: h - 26.0 * s }, &dim);
-                    text("Tab — следующее поле · Enter — вставить · Shift+Enter — в буфер · Esc — назад", &f11, D2D_RECT_F { left: pad, top: h - 22.0 * s, right: w, bottom: h }, &dim);
+                    if let (Some(f), Some(d)) = (&f11, &dim) {
+                        crate::ui::hint(&rt, &self.dw, f, "Tab — следующее поле · Enter — вставить · Shift+Enter — в буфер · Esc — назад", D2D_RECT_F { left: pad, top: h - 22.0 * s, right: w, bottom: h }, d);
+                    }
                 }
             }
             if rt.EndDraw(None, None).is_err() {

@@ -6,6 +6,9 @@ use std::path::PathBuf;
 pub struct Config {
     pub log_level: String,
     pub autostart: bool,
+    /// Hotkeys switched off in the settings, as "section.key" (e.g. "ink.zoom"). The key
+    /// itself stays in its section, so switching it back on restores it.
+    pub disabled_hotkeys: Vec<String>,
     pub hotkeys: Hotkeys,
     pub capture: Capture,
     pub save: Save,
@@ -82,11 +85,14 @@ pub struct ScrollCapture {
     pub max_height: u32,
     /// Scroll the window back to where it was afterwards (auto mode).
     pub restore_scroll: bool,
+    /// Where the content continues: "down", "up", "right" or "left" (used by the key;
+    /// the side button asks every time).
+    pub direction: String,
 }
 
 impl Default for ScrollCapture {
     fn default() -> Self {
-        Self { key: "Ctrl+L".into(), mode: "manual".into(), step: 3, settle_ms: 150, max_height: 30000, restore_scroll: true }
+        Self { key: "Ctrl+L".into(), mode: "manual".into(), step: 3, settle_ms: 150, max_height: 30000, restore_scroll: true, direction: "down".into() }
     }
 }
 
@@ -102,6 +108,9 @@ pub fn hotkey_is(spec: &str, vk: u32, ctrl: bool, shift: bool, alt: bool) -> boo
 #[serde(default)]
 pub struct TextHistory {
     pub enabled: bool,
+    /// Take over Win+V (the Windows clipboard history): the picker then opens on Win+V
+    /// only and `picker` is ignored.
+    pub replace_win_v: bool,
     /// Opens the picker next to the cursor.
     pub picker: String,
     /// Pauses/resumes recording.
@@ -119,6 +128,7 @@ impl Default for TextHistory {
     fn default() -> Self {
         Self {
             enabled: true,
+            replace_win_v: false,
             picker: "Ctrl+Shift+V".into(),
             pause: "Ctrl+Alt+P".into(),
             max_items: 1000,
@@ -354,10 +364,72 @@ impl Config {
     }
 }
 
-static CURRENT: std::sync::RwLock<Option<Config>> = std::sync::RwLock::new(None);
+impl Config {
+    /// The hotkey string behind a "section.key" id, for every key the settings can switch off.
+    fn hotkey_mut(&mut self, id: &str) -> Option<&mut String> {
+        Some(match id {
+            "hotkeys.capture" => &mut self.hotkeys.capture,
+            "hotkeys.shelf" => &mut self.hotkeys.shelf,
+            "ink.hold" => &mut self.ink.hold,
+            "ink.sticky" => &mut self.ink.sticky,
+            "ink.clear" => &mut self.ink.clear,
+            "ink.spotlight" => &mut self.ink.spotlight,
+            "ink.zoom" => &mut self.ink.zoom,
+            "ink.click_rings_toggle" => &mut self.ink.click_rings_toggle,
+            "ink.keys_toggle" => &mut self.ink.keys_toggle,
+            "board.hotkey" => &mut self.board.hotkey,
+            "dictation.hold" => &mut self.dictation.hold,
+            "record.stop" => &mut self.record.stop,
+            "clipboard_chip.toggle" => &mut self.clipboard_chip.toggle,
+            "text_history.picker" => &mut self.text_history.picker,
+            "text_history.pause" => &mut self.text_history.pause,
+            "scroll_capture.key" => &mut self.scroll_capture.key,
+            "redaction.key" => &mut self.redaction.key,
+            "redaction.hide_hotkey" => &mut self.redaction.hide_hotkey,
+            "tools.pen" => &mut self.tools.pen,
+            "tools.line" => &mut self.tools.line,
+            "tools.arrow" => &mut self.tools.arrow,
+            "tools.rect" => &mut self.tools.rect,
+            "tools.ellipse" => &mut self.tools.ellipse,
+            "tools.marker" => &mut self.tools.marker,
+            "tools.text" => &mut self.tools.text,
+            "tools.blur" => &mut self.tools.blur,
+            "tools.number" => &mut self.tools.number,
+            _ => return None,
+        })
+    }
 
+    /// What actually runs: switched-off hotkeys become empty strings (an empty hotkey is
+    /// never registered or matched), and so does the picker key while Win+V replaces it.
+    pub fn effective(&self) -> Config {
+        let mut c = self.clone();
+        for id in &self.disabled_hotkeys {
+            if let Some(h) = c.hotkey_mut(id) {
+                h.clear();
+            }
+        }
+        if c.text_history.replace_win_v {
+            c.text_history.picker.clear();
+        }
+        c
+    }
+}
+
+static CURRENT: std::sync::RwLock<Option<Config>> = std::sync::RwLock::new(None);
+/// The config as written in the file (the settings window edits this one).
+static RAW: std::sync::RwLock<Option<Config>> = std::sync::RwLock::new(None);
+
+/// `c` must be an effective config (see `Config::effective`).
 pub fn set_current(c: &Config) {
     *CURRENT.write().unwrap() = Some(c.clone());
+}
+
+pub fn set_raw(c: &Config) {
+    *RAW.write().unwrap() = Some(c.clone());
+}
+
+pub fn raw() -> Config {
+    RAW.read().unwrap().clone().unwrap_or_default()
 }
 
 pub fn current() -> Config {
@@ -385,7 +457,7 @@ pub struct Hotkeys {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { log_level: "info".into(), autostart: false, hotkeys: Hotkeys::default(), capture: Capture::default(), save: Save::default(), tools: Tools::default(), history: History::default(), ink: Ink::default(), board: Board::default(), dictation: Dictation::default(), record: Record::default(), clipboard_chip: ClipboardChip::default(), text_history: TextHistory::default(), scroll_capture: ScrollCapture::default(), redaction: Redaction::default() }
+        Self { log_level: "info".into(), autostart: false, disabled_hotkeys: Vec::new(), hotkeys: Hotkeys::default(), capture: Capture::default(), save: Save::default(), tools: Tools::default(), history: History::default(), ink: Ink::default(), board: Board::default(), dictation: Dictation::default(), record: Record::default(), clipboard_chip: ClipboardChip::default(), text_history: TextHistory::default(), scroll_capture: ScrollCapture::default(), redaction: Redaction::default() }
     }
 }
 
@@ -402,6 +474,9 @@ log_level = "info"
 
 # Start Shelf with Windows
 autostart = false
+
+# Hotkeys switched off in the settings, e.g. ["ink.zoom", "board.hotkey"]
+disabled_hotkeys = []
 
 [hotkeys]
 capture = "PrintScreen"
@@ -503,6 +578,8 @@ ignore_processes = ["KeePass.exe", "KeePassXC.exe", "1Password.exe", "Bitwarden.
 # History of copied text (encrypted for the current Windows user) and the picker
 [text_history]
 enabled = true
+# Take over Win+V from the Windows clipboard history; the picker key below is then ignored
+replace_win_v = false
 picker = "Ctrl+Shift+V"
 pause = "Ctrl+Alt+P"
 max_items = 1000
@@ -523,6 +600,8 @@ settle_ms = 150
 max_height = 30000
 # Scroll the window back afterwards (auto mode)
 restore_scroll = true
+# Where the content continues: down, up, right or left
+direction = "down"
 
 # Check before sending: find personal data in a capture (OCR) and hide it
 [redaction]
@@ -650,6 +729,19 @@ mod tests {
         for s in ["hotkeys", "capture", "save", "tools", "history", "ink", "board", "dictation", "record", "clipboard_chip", "text_history", "scroll_capture", "redaction"] {
             assert!(t.contains_key(s), "DEFAULT_TOML lacks [{s}]");
         }
+    }
+
+    #[test]
+    fn effective_config_drops_switched_off_hotkeys() {
+        let c = parse("disabled_hotkeys = [\"ink.zoom\", \"tools.pen\", \"nope.nope\"]\n[text_history]\nreplace_win_v = true").unwrap();
+        let e = c.effective();
+        assert_eq!(e.ink.zoom, "");
+        assert_eq!(e.tools.tool_keys()[0], 0);
+        assert_eq!(e.text_history.picker, "");
+        assert_eq!(e.ink.spotlight, "Ctrl+Alt+S");
+        // The file's own values are untouched.
+        assert_eq!(c.ink.zoom, "Ctrl+Alt+Z");
+        assert_eq!(c.text_history.picker, "Ctrl+Shift+V");
     }
 
     #[test]

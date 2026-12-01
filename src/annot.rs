@@ -28,6 +28,11 @@ pub const PALETTE: [u32; 8] = [0xE53935, 0xFB8C00, 0xFDD835, 0x43A047, 0x1E88E5,
 #[derive(Debug, Clone, PartialEq)]
 pub enum Kind {
     Pen(Vec<(f32, f32)>),
+    /// Pen stroke from a graphics tablet: (x, y, pressure 0..1). Pressure drives both the
+    /// width and the opacity along the stroke.
+    Brush(Vec<(f32, f32, f32)>),
+    /// The same for the marker: wide and translucent even at full pressure.
+    MarkerBrush(Vec<(f32, f32, f32)>),
     Marker(Vec<(f32, f32)>),
     Line((f32, f32), (f32, f32)),
     Arrow((f32, f32), (f32, f32)),
@@ -121,11 +126,17 @@ pub fn pixelate(buf: &mut [u8], stride: usize, origin: (i32, i32), size: (i32, i
 /// Toolbar: one row of square buttons under the selection (above it, or inside, when there is no room).
 /// Returns button rects in order: TOOLS, then the 8 palette swatches.
 pub fn toolbar_layout(sel: &Rect, mon: &Rect, scale: f32) -> Vec<Rect> {
+    bar_layout(sel, mon, scale, PALETTE.len())
+}
+
+/// Same row with `extra` buttons after the tools (the capture overlay has a single
+/// colour button that opens the palette).
+pub fn bar_layout(sel: &Rect, mon: &Rect, scale: f32, extra: usize) -> Vec<Rect> {
     let b = (34.0 * scale).round() as i32;
     let gap = (4.0 * scale).round() as i32;
     // Clear of the selection handles and of the panel padding drawn around the buttons.
     let off = (8.0 * scale).round() as i32;
-    let n = (TOOLS.len() + PALETTE.len()) as i32;
+    let n = (TOOLS.len() + extra) as i32;
     let width = n * b + gap; // extra gap between tools and palette
     let mut x = (sel.r - width).max(mon.l + off).min(mon.r - width - off);
     let y = if sel.b + off + b <= mon.b {
@@ -150,6 +161,7 @@ pub fn shape_bounds(s: &Shape) -> (f32, f32, f32, f32) {
     let pad = s.width * 2.0 + 2.0;
     let pts: Vec<(f32, f32)> = match &s.kind {
         Kind::Pen(p) | Kind::Marker(p) => p.clone(),
+        Kind::Brush(p) | Kind::MarkerBrush(p) => p.iter().map(|q| (q.0, q.1)).collect(),
         Kind::Line(a, b) | Kind::Arrow(a, b) => vec![*a, *b],
         Kind::Rect(r) | Kind::Ellipse(r) | Kind::Blur(r) | Kind::Fill(r) | Kind::Smear(r) => vec![(r.l as f32, r.t as f32), (r.r as f32, r.b as f32)],
         Kind::Text(p, t) => {
@@ -163,7 +175,7 @@ pub fn shape_bounds(s: &Shape) -> (f32, f32, f32, f32) {
             vec![(p.0 - r, p.1 - r), (p.0 + r, p.1 + r)]
         }
     };
-    let pad = if matches!(s.kind, Kind::Marker(_)) { pad * 2.0 } else { pad };
+    let pad = if matches!(s.kind, Kind::Marker(_) | Kind::MarkerBrush(_)) { pad * 2.0 } else { pad };
     let (mut l, mut t, mut r, mut b) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
     for (x, y) in pts {
         l = l.min(x);
@@ -224,6 +236,95 @@ fn v(p: (f32, f32), o: (f32, f32)) -> Vector2 {
     Vector2::new(p.0 - o.0, p.1 - o.1)
 }
 
+/// Width of a pressure stroke at pressure `p` (0..1) for the tool width `w`: a light
+/// touch is a quarter of the width, full pressure the whole of it.
+pub fn pressure_width(w: f32, p: f32) -> f32 {
+    w * (0.25 + 0.75 * p.clamp(0.0, 1.0))
+}
+
+/// Pressure (0..1) of the pen behind a WM_POINTER* message, or None when the pointer is
+/// not a pen. A pen that reports no pressure counts as fully pressed.
+pub fn pen_pressure(wp: windows::Win32::Foundation::WPARAM) -> Option<f32> {
+    use windows::Win32::UI::Input::Pointer::{GetPointerPenInfo, GetPointerType, POINTER_PEN_INFO};
+    use windows::Win32::UI::WindowsAndMessaging::{PEN_MASK_PRESSURE, POINTER_INPUT_TYPE, PT_PEN};
+    let id = (wp.0 & 0xFFFF) as u32;
+    unsafe {
+        let mut kind = POINTER_INPUT_TYPE::default();
+        if GetPointerType(id, &mut kind).is_err() || kind != PT_PEN {
+            return None;
+        }
+        let mut info = POINTER_PEN_INFO::default();
+        GetPointerPenInfo(id, &mut info).ok()?;
+        // 0..1024.
+        Some(if info.penMask & PEN_MASK_PRESSURE != 0 { (info.pressure as f32 / 1024.0).clamp(0.0, 1.0) } else { 1.0 })
+    }
+}
+
+/// Opacity of a pressure stroke at pressure `p`: never fully invisible.
+pub fn pressure_alpha(p: f32) -> f32 {
+    0.3 + 0.7 * p.clamp(0.0, 1.0)
+}
+
+/// A pressure stroke. Its segments differ in width and opacity, and drawn straight onto
+/// the picture the translucent ones would darken wherever they overlap (every joint).
+/// So the stroke goes to an off-screen layer where overlapping takes the stronger value
+/// instead of adding up, and the layer is then laid over the picture once.
+/// `strength` scales the opacity (1 for the pen, less for the marker).
+unsafe fn draw_brush(rt: &ID2D1RenderTarget, res: &Res, pts: &[(f32, f32, f32)], color: u32, w: f32, strength: f32, o: (f32, f32)) {
+    unsafe {
+        let Some(first) = pts.first() else { return };
+        // Bounds of the stroke on the target, clipped to it.
+        let pad = w / 2.0 + 2.0;
+        let (mut l, mut t, mut r, mut b) = (first.0, first.1, first.0, first.1);
+        for p in pts {
+            l = l.min(p.0);
+            t = t.min(p.1);
+            r = r.max(p.0);
+            b = b.max(p.1);
+        }
+        let size = rt.GetSize();
+        let (l, t) = ((l - pad - o.0).floor().max(0.0), (t - pad - o.1).floor().max(0.0));
+        let (r, b) = ((r + pad - o.0).ceil().min(size.width), (b + pad - o.1).ceil().min(size.height));
+        if r <= l || b <= t {
+            return;
+        }
+        let Ok(solid) = rt.CreateSolidColorBrush(&rgba(color, 1.0), None) else { return };
+        // Draws the segments onto `dst`, whose origin is at (`ox`, `oy`) of the picture.
+        let stroke = |dst: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, ox: f32, oy: f32| {
+            let at = |p: &(f32, f32, f32)| Vector2::new(p.0 - ox, p.1 - oy);
+            if pts.len() == 1 {
+                brush.SetOpacity(strength * pressure_alpha(first.2));
+                let rad = pressure_width(w, first.2) / 2.0;
+                dst.FillEllipse(&D2D1_ELLIPSE { point: at(first), radiusX: rad, radiusY: rad }, brush);
+            }
+            for s in pts.windows(2) {
+                let p = (s[0].2 + s[1].2) / 2.0;
+                brush.SetOpacity(strength * pressure_alpha(p));
+                dst.DrawLine(at(&s[0]), at(&s[1]), brush, pressure_width(w, p), &res.stroke_round);
+            }
+        };
+        let fmt = D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED };
+        let layer = rt.CreateCompatibleRenderTarget(Some(&D2D_SIZE_F { width: r - l, height: b - t }), None, Some(&fmt), D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE);
+        let blend = layer.as_ref().ok().and_then(|lay| lay.cast::<ID2D1DeviceContext>().ok());
+        match (layer, blend) {
+            (Ok(layer), Some(dc)) => {
+                let Ok(own) = layer.CreateSolidColorBrush(&rgba(color, 1.0), None) else { return };
+                layer.BeginDraw();
+                layer.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+                dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_MAX);
+                stroke(&layer, &own, l + o.0, t + o.1);
+                if layer.EndDraw(None, None).is_ok() {
+                    if let Ok(bmp) = layer.GetBitmap() {
+                        rt.DrawBitmap(&bmp, Some(&D2D_RECT_F { left: l, top: t, right: r, bottom: b }), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+                    }
+                }
+            }
+            // No off-screen layer: draw directly (joints of translucent parts look denser).
+            _ => stroke(rt, &solid, o.0, o.1),
+        }
+    }
+}
+
 /// Draws shapes onto `rt`, translating absolute coordinates by `-o`.
 /// Blur shapes are skipped: they are applied to pixels separately.
 pub fn draw(rt: &ID2D1RenderTarget, res: &Res, shapes: &[Shape], o: (f32, f32)) {
@@ -254,6 +355,9 @@ pub fn draw(rt: &ID2D1RenderTarget, res: &Res, shapes: &[Shape], o: (f32, f32)) 
                     }
                     rt.DrawGeometry(&path, &brush, w, &res.stroke_round);
                 }
+                Kind::Brush(pts) => draw_brush(rt, res, pts, s.color, w, 1.0, o),
+                // Like the plain marker: four times the width, and see-through at any pressure.
+                Kind::MarkerBrush(pts) => draw_brush(rt, res, pts, s.color, w * 4.0, 0.5, o),
                 Kind::Line(a, b) => rt.DrawLine(v(*a, o), v(*b, o), &brush, w, &res.stroke_round),
                 Kind::Arrow(a, b) => {
                     let (dx, dy) = (b.0 - a.0, b.1 - a.1);

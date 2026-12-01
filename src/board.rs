@@ -34,6 +34,8 @@ struct Board {
     visible: bool,
     bg: u32,
     opacity: f32,
+    /// Pressure of the graphics-tablet pen that is in range, 0..1 (None for the mouse).
+    pen_pressure: Option<f32>,
 }
 
 thread_local! {
@@ -74,6 +76,7 @@ pub fn init() {
             visible: false,
             bg: 0x1E1E1E,
             opacity: 0.85,
+            pen_pressure: None,
         };
         BOARD.with(|c| *c.borrow_mut() = Some(b));
     }
@@ -157,7 +160,12 @@ impl Board {
         self.commit_text();
         let p = self.world(x, y);
         let r = Rect::new(p.0 as i32, p.1 as i32, p.0 as i32, p.1 as i32);
-        let kind = match self.tool {
+        // With a tablet pen, pressure drives the width and opacity along the stroke.
+        let pressure = self.pen_pressure.map(|v| v.max(0.05));
+        let kind = match (self.tool, pressure) {
+            (Tool::Pen, Some(pr)) => Kind::Brush(vec![(p.0, p.1, pr)]),
+            (Tool::Marker, Some(pr)) => Kind::MarkerBrush(vec![(p.0, p.1, pr)]),
+            (tool, _) => match tool {
             Tool::Pen => Kind::Pen(vec![p]),
             Tool::Marker => Kind::Marker(vec![p]),
             Tool::Line => Kind::Line(p, p),
@@ -172,6 +180,7 @@ impl Board {
                 return;
             }
             Tool::Text => Kind::Text(p, String::new()),
+            },
         };
         self.pending = Some(Shape { kind, color: self.color, width: self.width });
         self.render();
@@ -180,9 +189,15 @@ impl Board {
     fn extend(&mut self, x: i32, y: i32) {
         let p = self.world(x, y);
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        let pressure = self.pen_pressure;
         let Some(s) = self.pending.as_mut() else { return };
         match &mut s.kind {
             Kind::Pen(pts) | Kind::Marker(pts) => pts.push(p),
+            Kind::Brush(pts) | Kind::MarkerBrush(pts) => {
+                // Without a fresh reading (the pen left mid-stroke) keep the last pressure.
+                let last = pts.last().map_or(1.0, |q| q.2);
+                pts.push((p.0, p.1, pressure.map_or(last, |v| v.max(0.05))));
+            }
             Kind::Line(a, b) | Kind::Arrow(a, b) => {
                 *b = p;
                 if shift {
@@ -367,6 +382,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 SetCapture(hwnd);
                 with(|b| b.pan_from = Some((x, y, b.cam)));
                 LRESULT(0)
+            }
+            // Pen (graphics tablet): remember its pressure, then let Windows turn the
+            // event into the usual mouse messages, which do the drawing.
+            WM_POINTERDOWN | WM_POINTERUPDATE => {
+                if let Some(p) = annot::pen_pressure(wp) {
+                    with(|b| b.pen_pressure = Some(p));
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_POINTERLEAVE => {
+                with(|b| b.pen_pressure = None);
+                DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_MOUSEMOVE => {
                 let (x, y) = xy(lp);

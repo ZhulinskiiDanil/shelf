@@ -307,7 +307,7 @@ impl Shelf {
                 rt.FillRectangle(&D2D_RECT_F { left: 0.0, top: self.header() as f32 - 1.0, right: w, bottom: self.header() as f32 }, &line);
                 let fy = h - self.footer() as f32;
                 rt.FillRectangle(&D2D_RECT_F { left: 0.0, top: fy, right: w, bottom: fy + 1.0 }, &line);
-                draw(&self.footer_hint(), f, D2D_RECT_F { left: 16.0 * s, top: fy + 8.0 * s, right: w - 16.0 * s, bottom: h }, &dim);
+                crate::ui::hint(&rt, &self.dw, f, &self.footer_hint(), D2D_RECT_F { left: 16.0 * s, top: fy + 9.0 * s, right: w - 16.0 * s, bottom: h }, &dim);
             }
             if self.text_tab {
                 let small = font(11.0, DWRITE_FONT_WEIGHT_NORMAL);
@@ -567,10 +567,28 @@ fn start_drag() {
     if paths.is_empty() {
         return;
     }
+    drag_hidden(|| crate::dragdrop::drag_files(&paths, None, false));
+}
+
+/// Runs a drag with the shelf out of the way: the window is hidden while the item is
+/// being dragged, so it does not cover the place it is dragged to. A drop closes the
+/// shelf for good; a cancelled drag brings it back as it was.
+fn drag_hidden(drag: impl FnOnce() -> bool) {
+    let Some(hwnd) = with(|s| s.hwnd) else { return };
     let mut dropped = false;
-    modal(|| dropped = crate::dragdrop::drag_files(&paths, None, false));
+    // `modal` keeps the deactivation caused by hiding from closing the shelf.
+    modal(|| unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        dropped = drag();
+        if !dropped {
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+            crate::overlay::force_foreground(hwnd);
+        }
+    });
     if dropped {
         with(|s| s.hide());
+    } else {
+        with(|s| s.redraw());
     }
 }
 
@@ -956,11 +974,7 @@ impl Shelf {
 
 fn start_text_drag() {
     let Some(text) = with(|s| s.texts.get(s.tsel).map(|e| e.text.clone())).flatten() else { return };
-    let mut dropped = false;
-    modal(|| dropped = crate::dragdrop::drag_text(&text));
-    if dropped {
-        with(|s| s.hide());
-    }
+    drag_hidden(|| crate::dragdrop::drag_text(&text));
 }
 
 /// Rounded corners and a hairline border from DWM (Windows 11).

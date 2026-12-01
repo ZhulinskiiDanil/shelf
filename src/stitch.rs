@@ -98,6 +98,77 @@ pub fn find_offset(prev: &[Row], cur: &[Row]) -> Option<usize> {
     best.map(|b| b.0)
 }
 
+/// Where the content continues when the user scrolls on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dir {
+    Down,
+    Up,
+    Right,
+    Left,
+}
+
+impl Dir {
+    pub const ALL: [Dir; 4] = [Dir::Down, Dir::Up, Dir::Right, Dir::Left];
+
+    /// "down", "up", "right", "left"; anything else is down.
+    pub fn parse(s: &str) -> Dir {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "up" => Dir::Up,
+            "right" => Dir::Right,
+            "left" => Dir::Left,
+            _ => Dir::Down,
+        }
+    }
+
+    pub fn horizontal(self) -> bool {
+        matches!(self, Dir::Right | Dir::Left)
+    }
+}
+
+/// Rows in reverse order.
+fn flip_v(px: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let stride = w * 4;
+    let mut out = Vec::with_capacity(px.len());
+    for y in (0..h).rev() {
+        out.extend_from_slice(&px[y * stride..(y + 1) * stride]);
+    }
+    out
+}
+
+/// Swaps x and y: a `w` × `h` image becomes `h` × `w`.
+fn transpose(px: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let mut out = vec![0u8; px.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let (s, d) = ((y * w + x) * 4, (x * h + y) * 4);
+            out[d..d + 4].copy_from_slice(&px[s..s + 4]);
+        }
+    }
+    out
+}
+
+/// The stitcher only knows "new content appears at the bottom". For the other three
+/// directions a frame is turned so that this holds, and the result is turned back.
+/// Returns (width, height, pixels) in the stitcher's orientation.
+pub fn to_down(px: &[u8], w: usize, h: usize, dir: Dir) -> (usize, usize, Vec<u8>) {
+    match dir {
+        Dir::Down => (w, h, px.to_vec()),
+        Dir::Up => (w, h, flip_v(px, w, h)),
+        Dir::Right => (h, w, transpose(px, w, h)),
+        Dir::Left => (h, w, flip_v(&transpose(px, w, h), h, w)),
+    }
+}
+
+/// Inverse of `to_down` for an image `w` × `h` in the stitcher's orientation.
+pub fn from_down(px: Vec<u8>, w: usize, h: usize, dir: Dir) -> (usize, usize, Vec<u8>) {
+    match dir {
+        Dir::Down => (w, h, px),
+        Dir::Up => (w, h, flip_v(&px, w, h)),
+        Dir::Right => (h, w, transpose(&px, w, h)),
+        Dir::Left => (h, w, transpose(&flip_v(&px, w, h), w, h)),
+    }
+}
+
 /// Incremental stitcher: feed frames in order; header from the first frame, footer from the last.
 pub struct Stitcher {
     pub w: usize,
@@ -199,6 +270,60 @@ mod tests {
             v.extend(std::iter::repeat_n([0u8, (y * 11) as u8, 255, 255], w).flatten());
         }
         v
+    }
+
+    #[test]
+    fn turning_frames_round_trips() {
+        let (w, h) = (5, 3);
+        let px: Vec<u8> = (0..w * h).flat_map(|i| [i as u8, 0, 0, 255]).collect();
+        for dir in Dir::ALL {
+            let (tw, th, t) = to_down(&px, w, h, dir);
+            assert_eq!((tw * th, t.len()), (w * h, px.len()));
+            assert_eq!(from_down(t, tw, th, dir), (w, h, px.clone()), "{dir:?}");
+        }
+        // What the user scrolls towards ends up at the bottom.
+        let at = |v: &[u8], w: usize, x: usize, y: usize| v[(y * w + x) * 4];
+        let (_, _, up) = to_down(&px, w, h, Dir::Up);
+        assert_eq!(at(&up, w, 0, h - 1), at(&px, w, 0, 0)); // top row
+        let (rw, rh, right) = to_down(&px, w, h, Dir::Right);
+        assert_eq!(at(&right, rw, 0, rh - 1), at(&px, w, w - 1, 0)); // right column
+        let (lw, lh, left) = to_down(&px, w, h, Dir::Left);
+        assert_eq!(at(&left, lw, 0, lh - 1), at(&px, w, 0, 0)); // left column
+        assert_eq!(Dir::parse(" Left "), Dir::Left);
+        assert_eq!(Dir::parse("sideways"), Dir::Down);
+    }
+
+    /// A wide page scrolled sideways stitches back into the page, in both directions.
+    #[test]
+    fn stitch_sideways() {
+        let (view_w, h, total_w) = (120, 40, 420);
+        // The tall test page turned on its side: column x of the wide page = row x of the tall one.
+        let tall = page(h, total_w);
+        let (ww, wh, wide) = from_down(tall, h, total_w, Dir::Right);
+        assert_eq!((ww, wh), (total_w, h));
+        let window = |x0: usize| -> Vec<u8> {
+            let mut v = Vec::with_capacity(view_w * h * 4);
+            for y in 0..h {
+                v.extend_from_slice(&wide[(y * total_w + x0) * 4..(y * total_w + x0 + view_w) * 4]);
+            }
+            v
+        };
+        for dir in [Dir::Right, Dir::Left] {
+            let xs: Vec<usize> = if dir == Dir::Right { (0..=total_w - view_w).step_by(50).collect() } else { (0..=total_w - view_w).rev().step_by(50).collect() };
+            let (sw, sh, first) = to_down(&window(xs[0]), view_w, h, dir);
+            let mut st = Stitcher::new(&first, sw, sh, 0);
+            for &x in &xs[1..] {
+                let (_, _, f) = to_down(&window(x), view_w, h, dir);
+                assert!(matches!(st.push(&f), Step::Added(50)), "{dir:?} at {x}");
+            }
+            let (ow, oh, out) = st.finish();
+            let (rw, rh, res) = from_down(out, ow, oh, dir);
+            let (lo, hi) = (*xs.iter().min().unwrap(), *xs.iter().max().unwrap() + view_w);
+            assert_eq!((rw, rh), (hi - lo, h), "{dir:?}");
+            for y in 0..h {
+                assert_eq!(res[y * rw * 4..(y + 1) * rw * 4], wide[(y * total_w + lo) * 4..(y * total_w + hi) * 4], "{dir:?} row {y}");
+            }
+        }
     }
 
     #[test]

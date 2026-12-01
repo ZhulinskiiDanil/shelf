@@ -22,7 +22,37 @@ pub enum Kind {
     List,
     /// Shortcut inside capture mode (checked against the built-in capture shortcuts).
     CaptureKey,
+    /// One of a fixed set, shown as a drop-down: (value in config.toml, label).
+    Enum(&'static [(&'static str, &'static str)]),
 }
+
+impl Kind {
+    /// Kinds edited as a key combination; each has an on/off switch next to it.
+    pub fn is_hotkey(&self) -> bool {
+        matches!(self, Kind::Hotkey | Kind::Key | Kind::Hold | Kind::CaptureKey)
+    }
+}
+
+const LOG_LEVELS: Kind = Kind::Enum(&[("error", "Только ошибки"), ("warn", "Предупреждения"), ("info", "Обычный"), ("debug", "Подробный"), ("trace", "Всё подряд")]);
+const SCROLL_MODES: Kind = Kind::Enum(&[("manual", "Вручную — прокручиваю сам"), ("auto", "Авто — Shelf прокручивает")]);
+pub const SCROLL_DIRS: Kind = Kind::Enum(&[("down", "Вниз"), ("up", "Вверх"), ("right", "Вправо"), ("left", "Влево")]);
+const KEEP_MODS: Kind = Kind::Enum(&[("Shift", "Shift"), ("Ctrl", "Ctrl"), ("Alt", "Alt")]);
+const LANGUAGES: Kind = Kind::Enum(&[("auto", "Определять автоматически"), ("ru", "Русский"), ("en", "Английский")]);
+const AUDIO: Kind = Kind::Enum(&[("system", "Системный звук"), ("mic", "Микрофон"), ("both", "Система и микрофон"), ("none", "Без звука")]);
+const FORMATS: Kind = Kind::Enum(&[("mp4", "MP4"), ("gif", "GIF (без звука)")]);
+const REDACT_STYLES: Kind = Kind::Enum(&[("fill", "Заливка"), ("pixelate", "Пикселизация"), ("blur", "Размытие")]);
+
+/// "section.key" as used in `disabled_hotkeys`.
+pub fn hotkey_id(fl: &Field) -> String {
+    format!("{}.{}", fl.section, fl.key)
+}
+
+/// The picker key is ignored while Win+V replaces it (shown locked in the settings).
+pub fn is_win_v_locked(fl: &Field) -> bool {
+    fl.section == "text_history" && fl.key == "picker"
+}
+
+pub const WIN_V_LOCK_HINT: &str = "Не используется: список открывается по Win+V («Буфер» → замена буфера Windows)";
 
 pub struct Field {
     pub page: &'static str,
@@ -40,7 +70,7 @@ pub const PAGES: [&str; 9] = ["Общие", "Хоткеи", "Захват", "И�
 
 pub const FIELDS: &[Field] = &[
     f("Общие", "", "autostart", "Запускать вместе с Windows", Kind::Bool),
-    f("Общие", "", "log_level", "Уровень лога (error, warn, info, debug, trace)", Kind::Text),
+    f("Общие", "", "log_level", "Уровень лога", LOG_LEVELS),
     f("Общие", "history", "watch_clipboard", "Сохранять картинки из буфера обмена", Kind::Bool),
     f("Общие", "history", "max_items", "Лимит истории, снимков", Kind::Int),
     f("Общие", "history", "max_mb", "Лимит истории, МБ", Kind::Int),
@@ -65,7 +95,8 @@ pub const FIELDS: &[Field] = &[
     f("Захват", "capture", "magnifier", "Лупа у курсора", Kind::Bool),
     f("Захват", "save", "dir", "Папка для Ctrl+S (пусто = Изображения\\Shelf)", Kind::Path),
     f("Захват", "save", "filename", "Шаблон имени (%Y %m %d %H %M %S)", Kind::Text),
-    f("Захват", "scroll_capture", "mode", "Длинный скриншот: режим (auto, manual)", Kind::Text),
+    f("Захват", "scroll_capture", "mode", "Длинный скриншот: режим", SCROLL_MODES),
+    f("Захват", "scroll_capture", "direction", "Длинный скриншот: направление по клавише", SCROLL_DIRS),
     f("Захват", "scroll_capture", "step", "Длинный скриншот: шаг колеса, щелчков", Kind::Int),
     f("Захват", "scroll_capture", "settle_ms", "Длинный скриншот: пауза после шага, мс", Kind::Int),
     f("Захват", "scroll_capture", "max_height", "Длинный скриншот: макс. высота, px", Kind::Int),
@@ -82,31 +113,32 @@ pub const FIELDS: &[Field] = &[
     f("Рисование", "ink", "color", "Цвет чернил", Kind::Color),
     f("Рисование", "ink", "width", "Толщина", Kind::Float),
     f("Рисование", "ink", "fade_ms", "Таяние через, мс", Kind::Int),
-    f("Рисование", "ink", "keep_modifier", "Не таять с модификатором (Shift, Ctrl, Alt)", Kind::Text),
+    f("Рисование", "ink", "keep_modifier", "Не таять с модификатором", KEEP_MODS),
     f("Рисование", "ink", "click_rings", "Подсветка кликов при запуске", Kind::Bool),
     f("Рисование", "ink", "show_keys", "Показ клавиш при запуске", Kind::Bool),
     f("Рисование", "board", "opacity", "Непрозрачность доски (0.1–1)", Kind::Float),
     f("Рисование", "board", "background", "Фон доски", Kind::Color),
     f("Диктовка", "dictation", "model", "Файл модели (пусто = models\\ggml-base.bin)", Kind::Path),
-    f("Диктовка", "dictation", "language", "Язык (auto, ru, en)", Kind::Text),
+    f("Диктовка", "dictation", "language", "Язык", LANGUAGES),
     f("Диктовка", "dictation", "paste", "Сразу вставлять текст", Kind::Bool),
     f("Диктовка", "dictation", "unload_after_min", "Выгружать модель через, мин", Kind::Int),
     f("Запись", "record", "fps", "Кадров в секунду", Kind::Int),
     f("Запись", "record", "cursor", "Показывать курсор", Kind::Bool),
-    f("Запись", "record", "audio", "Звук (system, mic, both, none)", Kind::Text),
+    f("Запись", "record", "audio", "Звук", AUDIO),
     f("Запись", "record", "max_mb", "Сжимать до, МБ (0 — без лимита)", Kind::Float),
-    f("Запись", "record", "format", "Формат (mp4, gif)", Kind::Text),
+    f("Запись", "record", "format", "Формат", FORMATS),
     f("Буфер", "clipboard_chip", "enabled", "Показывать чип при копировании", Kind::Bool),
     f("Буфер", "clipboard_chip", "duration_ms", "Сколько показывать, мс", Kind::Int),
     f("Буфер", "clipboard_chip", "fade_ms", "Затухание, мс (0 — без него)", Kind::Int),
     f("Буфер", "clipboard_chip", "show_own", "Показывать для копий из Shelf", Kind::Bool),
     f("Буфер", "clipboard_chip", "ignore_processes", "Не показывать для программ (через запятую)", Kind::List),
     f("Буфер", "text_history", "enabled", "Сохранять историю скопированного текста", Kind::Bool),
+    f("Буфер", "text_history", "replace_win_v", "Заменить буфер Windows: история текста по Win+V", Kind::Bool),
     f("Буфер", "text_history", "max_items", "История текста: записей", Kind::Int),
     f("Буфер", "text_history", "max_age_days", "История текста: хранить дней (0 — всегда)", Kind::Int),
     f("Буфер", "text_history", "max_entry_kb", "История текста: макс. размер записи, КБ", Kind::Int),
     f("Буфер", "text_history", "ignore_processes", "История текста: не сохранять из программ", Kind::List),
-    f("Приватность", "redaction", "style", "Как скрывать (fill, pixelate, blur)", Kind::Text),
+    f("Приватность", "redaction", "style", "Как скрывать", REDACT_STYLES),
     f("Приватность", "redaction", "padding", "Запас вокруг слова, px", Kind::Int),
     f("Приватность", "redaction", "background", "Фоновая проверка после Ctrl+C", Kind::Bool),
     f("Приватность", "redaction", "email", "Искать email", Kind::Bool),
@@ -162,6 +194,8 @@ pub fn read(c: &config::Config, fl: &Field) -> String {
         ("clipboard_chip", "show_own") => b(c.clipboard_chip.show_own),
         ("clipboard_chip", "ignore_processes") => c.clipboard_chip.ignore_processes.join(", "),
         ("text_history", "enabled") => b(c.text_history.enabled),
+        ("text_history", "replace_win_v") => b(c.text_history.replace_win_v),
+        ("scroll_capture", "direction") => c.scroll_capture.direction.clone(),
         ("scroll_capture", "key") => c.scroll_capture.key.clone(),
         ("redaction", "key") => c.redaction.key.clone(),
         ("redaction", "hide_hotkey") => c.redaction.hide_hotkey.clone(),
@@ -247,7 +281,16 @@ pub fn parse(fl: &Field, text: &str) -> Result<Item, String> {
             Ok(value(a))
         }
         Kind::Text | Kind::Path => Ok(value(t)),
+        Kind::Enum(opts) => match opts.iter().find(|o| o.0.eq_ignore_ascii_case(t)) {
+            Some(o) => Ok(value(o.0)),
+            None => err("нет такого варианта"),
+        },
     }
+}
+
+/// Index of `val` among the options of an enum field (case-insensitive).
+pub fn enum_index(opts: &[(&str, &str)], val: &str) -> Option<usize> {
+    opts.iter().position(|o| o.0.eq_ignore_ascii_case(val.trim()))
 }
 
 /// Writes values into the TOML document, creating sections as needed and keeping comments.
@@ -262,6 +305,15 @@ pub fn apply(doc: &mut DocumentMut, updates: &[(&Field, Item)]) {
             doc[fl.section][fl.key] = v.clone();
         }
     }
+}
+
+/// Writes the list of switched-off hotkeys (top level, before the sections).
+pub fn apply_disabled(doc: &mut DocumentMut, ids: &[String]) {
+    let mut a = toml_edit::Array::new();
+    for id in ids {
+        a.push(id.as_str());
+    }
+    doc["disabled_hotkeys"] = value(a);
 }
 
 /// Human-readable conflicts among the given (label, hotkey) pairs and among capture keys.
@@ -342,6 +394,37 @@ mod tests {
         assert!(s.contains("autostart = true"));
         let back = config::parse(&s).unwrap();
         assert_eq!(back.record.fps, 60);
+    }
+
+    #[test]
+    fn switched_off_hotkeys_round_trip() {
+        // A config written before this option existed: the key is added at the top level.
+        let mut doc: DocumentMut = "autostart = false\n\n[hotkeys]\nshelf = \"Alt+S\"\n\n[ink]\nzoom = \"Ctrl+Alt+Z\"\n".parse().unwrap();
+        apply_disabled(&mut doc, &["ink.zoom".to_string(), "hotkeys.shelf".to_string()]);
+        let back = config::parse(&doc.to_string()).unwrap();
+        assert_eq!(back.disabled_hotkeys, ["ink.zoom", "hotkeys.shelf"]);
+        assert_eq!(back.hotkeys.shelf, "Alt+S");
+        let eff = back.effective();
+        assert_eq!((eff.hotkeys.shelf.as_str(), eff.ink.zoom.as_str()), ("", ""));
+        // Every switchable field has an id the config understands.
+        let all: Vec<String> = FIELDS.iter().filter(|f| f.kind.is_hotkey()).map(hotkey_id).collect();
+        let mut c = config::Config::default();
+        c.disabled_hotkeys = all.clone();
+        let e = c.effective();
+        for fl in FIELDS.iter().filter(|f| f.kind.is_hotkey()) {
+            assert_eq!(read(&e, fl), "", "{} is not switched off", hotkey_id(fl));
+        }
+        assert!(global_conflicts(&e).is_empty());
+    }
+
+    #[test]
+    fn enums() {
+        let fl = field("record", "audio");
+        assert_eq!(parse(fl, "Both").unwrap().as_str(), Some("both"));
+        assert!(parse(fl, "loud").is_err());
+        let Kind::Enum(opts) = fl.kind else { panic!() };
+        assert_eq!(enum_index(opts, " MIC "), Some(1));
+        assert_eq!(enum_index(opts, "x"), None);
     }
 
     #[test]

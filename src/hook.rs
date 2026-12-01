@@ -19,6 +19,14 @@ static SWALLOW_UP: AtomicBool = AtomicBool::new(false);
 /// Time of the last capture key press, read by the UI thread for metrics.
 pub static PRESSED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// Win+V opens the text picker instead of the Windows clipboard history.
+static WIN_V: AtomicBool = AtomicBool::new(false);
+static WIN_V_DOWN: AtomicBool = AtomicBool::new(false);
+
+pub fn set_win_v(on: bool) {
+    WIN_V.store(on, Ordering::Relaxed);
+}
+
 pub fn set_capture_key(hk: Option<Hotkey>) {
     CAPTURE_VK.store(hk.map(|h| h.vk).unwrap_or(0), Ordering::Relaxed);
     CAPTURE_MODS.store(hk.map(|h| h.mods).unwrap_or(0), Ordering::Relaxed);
@@ -75,6 +83,25 @@ unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     crate::scroll::STOP.store(true, Ordering::Relaxed);
                 }
                 return LRESULT(1);
+            }
+            // Win+V taken over from the Windows clipboard history: opens the text picker.
+            // The hook sees the key before the shell's own hotkey does.
+            if WIN_V.load(Ordering::Relaxed) && k.vkCode == 0x56 && k.flags.0 & LLKHF_INJECTED.0 == 0 {
+                if down {
+                    if WIN_V_DOWN.load(Ordering::Relaxed) {
+                        return LRESULT(1); // auto-repeat
+                    }
+                    if mods_now() == MOD_WIN {
+                        WIN_V_DOWN.store(true, Ordering::Relaxed);
+                        // Otherwise releasing Win alone would open the Start menu.
+                        send_mask_key();
+                        let hwnd = HWND(TARGET.load(Ordering::Relaxed) as _);
+                        let _ = PostMessageW(Some(hwnd), WM_HOTKEY, WPARAM(crate::HK_TEXT_PICK as usize), LPARAM(0));
+                        return LRESULT(1);
+                    }
+                } else if WIN_V_DOWN.swap(false, Ordering::Relaxed) {
+                    return LRESULT(1);
+                }
             }
             if dict_key(k.vkCode, down) {
                 return LRESULT(1);
@@ -158,6 +185,11 @@ pub fn set_ink_msg(msg: u32) {
 /// "CapsLock", any key name, or "XButton1" / "XButton2".
 pub fn set_hold(spec: &str) -> Result<(), String> {
     match spec.trim().to_ascii_lowercase().as_str() {
+        // Switched off in the settings.
+        "" => {
+            HOLD_VK.store(0, Ordering::Relaxed);
+            HOLD_XBUTTON.store(0, Ordering::Relaxed);
+        }
         "xbutton1" | "mouse4" => {
             HOLD_VK.store(0, Ordering::Relaxed);
             HOLD_XBUTTON.store(1, Ordering::Relaxed);

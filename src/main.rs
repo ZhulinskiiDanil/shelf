@@ -21,6 +21,7 @@ mod logger;
 mod names;
 mod ocr;
 mod overlay;
+mod recbar;
 mod record;
 mod redact;
 mod settings;
@@ -32,6 +33,7 @@ mod texthist;
 mod textpick;
 mod transcode;
 mod ui;
+mod lasso;
 mod gifout;
 
 use std::cell::RefCell;
@@ -273,8 +275,13 @@ pub fn shell_open(path: &Path) {
 
 // ! --- Config --- !
 
-fn apply_config(cfg: &config::Config, old: Option<&config::Config>) {
+/// `raw` and `old` are configs as written in the file; everything at run time uses the
+/// effective one (switched-off hotkeys removed).
+fn apply_config(raw: &config::Config, old: Option<&config::Config>) {
+    let eff = raw.effective();
+    let cfg = &eff;
     logger::set_level(&cfg.log_level);
+    config::set_raw(raw);
     config::set_current(cfg);
     history::set_template(&cfg.save.filename);
     history::set_limits(cfg.history.max_items, cfg.history.max_mb);
@@ -288,8 +295,11 @@ fn apply_config(cfg: &config::Config, old: Option<&config::Config>) {
     }
     overlay::set_magnifier(cfg.capture.magnifier);
     board::configure(cfg.board.opacity, config::parse_color(&cfg.board.background).unwrap_or(0x1E1E1E));
-    if old.map(|o| (&o.hotkeys, &o.ink, &o.board.hotkey, &o.dictation.hold, &o.record.stop, &o.clipboard_chip, &o.text_history, &o.redaction.hide_hotkey)) != Some((&cfg.hotkeys, &cfg.ink, &cfg.board.hotkey, &cfg.dictation.hold, &cfg.record.stop, &cfg.clipboard_chip, &cfg.text_history, &cfg.redaction.hide_hotkey)) {
+    let keys = |c: &config::Config| (c.hotkeys.clone(), c.ink.clone(), c.board.hotkey.clone(), c.dictation.hold.clone(), c.record.stop.clone(), c.clipboard_chip.clone(), c.text_history.clone(), c.redaction.hide_hotkey.clone(), c.disabled_hotkeys.clone());
+    if old.map(keys) != Some(keys(raw)) {
         register_hotkeys(cfg);
+        hook::set_win_v(raw.text_history.replace_win_v);
+        log::info!("text picker on Win+V = {}", raw.text_history.replace_win_v);
     }
     sync_ink_features();
 }
@@ -302,11 +312,14 @@ fn register_hotkeys(cfg: &config::Config) {
     for c in settings_model::global_conflicts(cfg) {
         log::warn!("hotkey conflict: {c}");
     }
+    // An empty key is one switched off in the settings: nothing to register, not an error.
     match config::parse_hotkey(&cfg.dictation.hold) {
         Ok(hk) => hook::set_dictation_key(Some(hk)),
         Err(e) => {
             hook::set_dictation_key(None);
-            log::error!("dictation hold: {e}");
+            if !cfg.dictation.hold.is_empty() {
+                log::error!("dictation hold: {e}");
+            }
         }
     }
     // The capture key goes through the low-level hook so it can override PrtScrn.
@@ -317,7 +330,11 @@ fn register_hotkeys(cfg: &config::Config) {
         }
         Err(e) => {
             hook::set_capture_key(None);
-            log::error!("hotkey capture: {e}");
+            if cfg.hotkeys.capture.is_empty() {
+                log::info!("hotkey capture is switched off");
+            } else {
+                log::error!("hotkey capture: {e}");
+            }
         }
     }
     if let Err(e) = hook::set_hold(&cfg.ink.hold) {
@@ -348,6 +365,10 @@ fn register_hotkeys(cfg: &config::Config) {
     ] {
         unsafe {
             let _ = UnregisterHotKey(Some(hwnd), id);
+        }
+        if spec.is_empty() {
+            log::info!("hotkey {name} is switched off");
+            continue;
         }
         match config::parse_hotkey(spec) {
             Ok(hk) => unsafe {
@@ -587,7 +608,7 @@ fn on_ink(kind: usize, lp: LPARAM) {
     match kind {
         hook::INK_HOLD_DOWN => {
             let (x, y) = cursor();
-            ink::with(|i| i.begin(x, y, keep_held()));
+            ink::with(|i| i.arm(x, y, keep_held()));
         }
         hook::INK_STICKY_DOWN => {
             let (x, y) = hook::unpack(lp);
@@ -787,10 +808,11 @@ pub fn trim_working_set() {
 pub const GIF_FPS: u32 = 15;
 pub const GIF_MAX_W: u32 = 720;
 
-fn stop_recording() {
+pub fn stop_recording() {
     if !record::is_recording() {
         return;
     }
+    recbar::hide();
     ink::with(|i| {
         i.rec_rect = None;
         i.request_render();

@@ -23,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 use std::os::windows::ffi::OsStrExt;
 use windows_numerics::Vector2;
+use crate::lasso;
 
 const CLASS: PCWSTR = w!("Shelf.Capture");
 const DRAG_THRESHOLD: i32 = 3;
@@ -38,6 +39,18 @@ enum Mode {
     Grabbing { grip: Grip, orig: Rect, at: (i32, i32) },
     /// Drawing a markup shape with the mouse.
     Annotating,
+    /// Drawing a free-form (lasso) selection.
+    Lasso,
+    /// Dragging vertex `i` of the polygon selection.
+    Vertex { i: usize },
+    /// Moving the whole polygon selection.
+    MovePoly { at: (i32, i32) },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SelShape {
+    Rect,
+    Lasso,
 }
 
 pub enum Finish {
@@ -90,7 +103,36 @@ pub struct Overlay {
     full: Option<FullImage>,
     /// M15 check-before-sending state.
     redact: Option<RedactUi>,
+    /// How a new selection is drawn (rectangle or lasso).
+    shape: SelShape,
+    /// Polygon selection (lasso or edited points); `sel` is its bounding box.
+    poly: Option<Vec<lasso::Pt>>,
+    /// Polygon at the start of a move.
+    poly_orig: Vec<lasso::Pt>,
+    /// "Points" chosen before selecting: the next rectangle becomes an editable polygon.
+    points_next: bool,
+    /// The colour drop-down of the toolbar is open.
+    palette_open: bool,
+    /// The width was just changed (wheel or keys): show the size outline at the cursor.
+    size_hint: bool,
+    /// The direction list of the long-screenshot side button is open.
+    dir_open: bool,
+    /// Direction picked from that list for the scrolling capture about to start.
+    scroll_dir: Option<crate::stitch::Dir>,
+    /// Side button pressed: the action runs when the mouse button is released.
+    armed_action: Option<Finish>,
+    /// Selection (and its polygon) that a double click replaced with the whole monitor;
+    /// the next double click brings it back.
+    before_full: Option<(Rect, Option<Vec<lasso::Pt>>)>,
+    /// Brush size being set with F: (centre of the circle, width before).
+    brush_resize: Option<((i32, i32), f32)>,
+    /// Pressure of the pen that is in range, 0..1 (None for the mouse).
+    pen_pressure: Option<f32>,
 }
+
+/// Timer that hides the size outline a moment after the last width change.
+const SIZE_HINT_TIMER: usize = 1;
+const SIZE_HINT_MS: u32 = 900;
 
 thread_local! {
     static OVERLAY: RefCell<Option<Overlay>> = const { RefCell::new(None) };
@@ -162,6 +204,18 @@ pub fn init(owner: HWND, magnifier: bool) {
             blur_bmps: Vec::new(),
             full: None,
             redact: None,
+            shape: SelShape::Rect,
+            poly: None,
+            poly_orig: Vec::new(),
+            points_next: false,
+            palette_open: false,
+            size_hint: false,
+            dir_open: false,
+            scroll_dir: None,
+            armed_action: None,
+            before_full: None,
+            brush_resize: None,
+            pen_pressure: None,
         };
         // Warm up: device, brushes and the screen buffer are allocated now, not on first PrtScrn.
         ov.ensure_gfx();
@@ -295,6 +349,17 @@ impl Overlay {
         self.redact = None;
         self.mode = Mode::Hover;
         self.sel = Rect::default();
+        self.shape = SelShape::Rect;
+        self.poly = None;
+        self.points_next = false;
+        self.palette_open = false;
+        self.size_hint = false;
+        self.dir_open = false;
+        self.scroll_dir = None;
+        self.armed_action = None;
+        self.before_full = None;
+        self.brush_resize = None;
+        self.pen_pressure = None;
         self.doc.clear();
         self.tool = None;
         self.pending = None;
@@ -375,26 +440,63 @@ impl Overlay {
             g.rt.BeginDraw();
             g.rt.DrawBitmap(bmp, Some(&full), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
             g.rt.FillRectangle(&full, &g.dim);
+            let poly = self.poly.as_ref().filter(|p| p.len() >= 2 && self.mode != Mode::Hover);
             if !target.is_empty() {
                 let t = local(&target);
-                g.rt.DrawBitmap(bmp, Some(&t), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, Some(&t));
+                let geo = poly.filter(|p| p.len() >= 3).and_then(|p| poly_geometry(&self.factory, p, (o.0 as f32, o.1 as f32), true));
+                match &geo {
+                    // Free-form selection: the bright frame only inside the outline.
+                    Some(geo) => {
+                        let params = D2D1_LAYER_PARAMETERS {
+                            contentBounds: t,
+                            geometricMask: std::mem::ManuallyDrop::new(Some(geo.cast().unwrap())),
+                            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            maskTransform: windows_numerics::Matrix3x2::identity(),
+                            opacity: 1.0,
+                            opacityBrush: std::mem::ManuallyDrop::new(None),
+                            layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                        };
+                        g.rt.PushLayer(&params, None::<&ID2D1Layer>);
+                        g.rt.DrawBitmap(bmp, Some(&full), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+                        g.rt.PopLayer();
+                    }
+                    None if poly.is_some() => {}
+                    None => g.rt.DrawBitmap(bmp, Some(&t), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, Some(&t)),
+                }
                 // Markup is shown over the whole screen (as in Lightshot); the result keeps only the selection.
                 self.draw_markup(g, &full);
-                let bw = (scale).max(1.0).round();
-                let border = D2D_RECT_F { left: t.left - bw / 2.0, top: t.top - bw / 2.0, right: t.right + bw / 2.0, bottom: t.bottom + bw / 2.0 };
-                g.rt.DrawRectangle(&border, &g.accent, bw, None);
-                if matches!(self.mode, Mode::Selected | Mode::Grabbing { .. } | Mode::Annotating) {
-                    self.draw_handles(g, &t, scale);
+                if let Some(p) = poly {
+                    self.draw_outline(g, p, scale);
+                } else {
+                    let bw = (scale).max(1.0).round();
+                    let border = D2D_RECT_F { left: t.left - bw / 2.0, top: t.top - bw / 2.0, right: t.right + bw / 2.0, bottom: t.bottom + bw / 2.0 };
+                    g.rt.DrawRectangle(&border, &g.accent, bw, None);
+                    if matches!(self.mode, Mode::Selected | Mode::Grabbing { .. } | Mode::Annotating) {
+                        self.draw_handles(g, &t, scale);
+                    }
                 }
-                self.draw_size_label(g, &target, scale);
-                if matches!(self.mode, Mode::Selected | Mode::Grabbing { .. } | Mode::Annotating) {
+                if self.mode != Mode::Lasso {
+                    self.draw_size_label(g, &target, scale);
+                }
+                if self.toolbar_visible() {
                     self.draw_toolbar(g, scale);
                 }
                 self.draw_redaction(g, scale);
             }
-            if self.magnifier && !matches!(self.mode, Mode::Selected | Mode::Annotating | Mode::Grabbing { grip: Grip::Move, .. }) {
+            let bar = self.shape_bar();
+            if !bar.is_empty() {
+                let o = (self.bounds.l, self.bounds.t);
+                let key = config::current().scroll_capture.key;
+                let side = crate::ui::SideActions { recording: crate::record::is_recording(), scroll_key: &key, menu_open: self.dir_open };
+                // An open list (colours or directions) takes the hover.
+                let hover = if self.palette_open { (i32::MIN, i32::MIN) } else { self.cursor };
+                crate::ui::shape_bar(&g.rt, &self.res, &bar, o, self.shape_active(), hover, scale, &side);
+                crate::ui::dir_menu(&g.rt, &self.res, &self.dir_rects(), o, self.cursor, scale);
+            }
+            if self.magnifier_visible() {
                 self.draw_magnifier(g, bmp, scale);
             }
+            self.draw_size_hint(g);
             if g.rt.EndDraw(None, None).is_err() {
                 // Device lost: rebuild on next show.
                 self.gfx = None;
@@ -436,15 +538,92 @@ impl Overlay {
         }
     }
 
+    fn toolbar_visible(&self) -> bool {
+        matches!(self.mode, Mode::Selected | Mode::Grabbing { .. } | Mode::Annotating | Mode::Vertex { .. } | Mode::MovePoly { .. })
+    }
+
     fn toolbar(&self) -> Vec<Rect> {
         let c = ((self.sel.l + self.sel.r) / 2, (self.sel.t + self.sel.b) / 2);
         // Work area, so the bar of a full-screen selection does not sit on the taskbar.
         let mon = work_area(c.0, c.1).unwrap_or_else(|| self.monitor_at(c.0, c.1));
-        annot::toolbar_layout(&self.sel, &mon, geom::scale_at(&self.monitors, c.0, c.1))
+        // Tools and one colour button; the palette itself is a drop-down (`palette_rects`).
+        annot::bar_layout(&self.sel, &mon, geom::scale_at(&self.monitors, c.0, c.1), 1)
+    }
+
+    /// Swatches of the open colour drop-down: a 4 × 2 grid under the colour button
+    /// (above it when there is no room below).
+    fn palette_rects(&self) -> Vec<Rect> {
+        if !self.palette_open || !self.toolbar_visible() {
+            return Vec::new();
+        }
+        let bar = self.toolbar();
+        let Some(btn) = bar.last() else { return Vec::new() };
+        let mon = self.monitor_at(btn.l, btn.t);
+        let s = geom::scale_at(&self.monitors, btn.l, btn.t);
+        let b = btn.w();
+        let gap = (10.0 * s).round() as i32;
+        let (cols, rows) = (4, annot::PALETTE.len() as i32 / 4);
+        let x = (btn.r - cols * b).max(mon.l + gap).min(mon.r - cols * b - gap);
+        let y = if btn.b + gap + rows * b + gap <= mon.b { btn.b + gap } else { btn.t - gap - rows * b };
+        (0..annot::PALETTE.len() as i32).map(|i| Rect::new(x + i % cols * b, y + i / cols * b, x + (i % cols + 1) * b, y + (i / cols + 1) * b)).collect()
     }
 
     fn draw_toolbar(&self, g: &Gfx, scale: f32) {
-        crate::ui::toolbar(&g.rt, &self.res, &self.toolbar(), (self.bounds.l, self.bounds.t), self.tool, self.color, self.cursor, scale, &[]);
+        let o = (self.bounds.l, self.bounds.t);
+        // An open list hides the tooltips under it.
+        let hover = if self.palette_open || self.dir_open { (i32::MIN, i32::MIN) } else { self.cursor };
+        crate::ui::toolbar(&g.rt, &self.res, &self.toolbar(), o, self.tool, self.color, hover, scale, &[]);
+        crate::ui::palette(&g.rt, &self.palette_rects(), o, self.color, self.cursor, scale);
+    }
+
+    /// Outline of the size the current tool draws with, at the cursor.
+    fn draw_size_hint(&self, g: &Gfx) {
+        if !(self.size_hint || self.brush_resize.is_some()) || !self.toolbar_visible() || self.mode == Mode::Annotating || self.is_typing() {
+            return;
+        }
+        // While resizing with F the circle stays where it was anchored.
+        let at = self.brush_resize.map_or(self.cursor, |r| r.0);
+        let (x, y) = ((at.0 - self.bounds.l) as f32 + 0.5, (at.1 - self.bounds.t) as f32 + 0.5);
+        let fs = annot::font_size(self.width);
+        let (d, caret) = match self.tool {
+            Some(Tool::Blur) => return,
+            Some(Tool::Marker) => (self.width * 4.0, None),
+            Some(Tool::Number) => (fs * 1.7, None),
+            Some(Tool::Text) => (0.0, Some((fs * 0.55, fs * 1.3))),
+            _ => (self.width, None),
+        };
+        let scale = self.scale();
+        crate::ui::size_hint(&g.rt, x, y, d, caret, scale);
+        let r = d / 2.0 + 8.0 * scale;
+        self.label(g, &format!("{}", self.width as i32), x + r, y + r, scale);
+    }
+
+    /// Polygon outline; while editing (no tool), round handles on points and small
+    /// "+" handles on edge midpoints for adding points.
+    fn draw_outline(&self, g: &Gfx, p: &[lasso::Pt], scale: f32) {
+        let o = (self.bounds.l as f32, self.bounds.t as f32);
+        let closed = self.mode != Mode::Lasso;
+        unsafe {
+            if let Some(geo) = poly_geometry(&self.factory, p, o, closed) {
+                g.rt.DrawGeometry(&geo, &g.accent, 1.5 * scale, None);
+            }
+            let editing = self.tool.is_none() && matches!(self.mode, Mode::Selected | Mode::Vertex { .. } | Mode::MovePoly { .. });
+            if !editing {
+                return;
+            }
+            let tol = self.grip_tol() as f32 * 1.5;
+            for (_, m) in lasso::midpoints(p, tol * 3.0) {
+                let c = Vector2::new(m.0 - o.0, m.1 - o.1);
+                let r = 3.5 * scale;
+                if let Some(b) = crate::ui::brush(&g.rt, 0x1C1C1E, 0.85) {
+                    g.rt.FillEllipse(&D2D1_ELLIPSE { point: c, radiusX: r, radiusY: r }, &b);
+                }
+                g.rt.DrawEllipse(&D2D1_ELLIPSE { point: c, radiusX: r, radiusY: r }, &g.accent, 1.2 * scale, None);
+            }
+            for v in p {
+                crate::ui::handle(&g.rt, v.0 - o.0, v.1 - o.1, scale);
+            }
+        }
     }
 
     unsafe fn draw_handles(&self, g: &Gfx, t: &D2D_RECT_F, scale: f32) {
@@ -470,6 +649,20 @@ impl Overlay {
             y = target.t + (6.0 * scale) as i32;
         }
         self.label(g, &text, (target.l.max(mon.l) + if y > target.t { (6.0 * scale) as i32 } else { 0 } - self.bounds.l) as f32, (y - self.bounds.t) as f32, scale);
+    }
+
+    fn magnifier_visible(&self) -> bool {
+        self.magnifier && self.full.is_none() && matches!(self.mode, Mode::Hover | Mode::Pressing { .. } | Mode::Drawing { .. } | Mode::Grabbing { .. })
+            && !matches!(self.mode, Mode::Grabbing { grip: Grip::Move, .. })
+    }
+
+    /// Copies the colour under the cursor and closes capture mode; the clipboard chip shows it.
+    fn copy_color(&mut self, rgb: bool) {
+        let Some((r, g, b)) = self.pixel(self.cursor.0, self.cursor.1) else { return };
+        let text = if rgb { format!("rgb({r}, {g}, {b})") } else { format!("#{r:02X}{g:02X}{b:02X}") };
+        self.hide();
+        clipboard::set_text(self.owner, &text);
+        log::info!("eyedropper: {text}");
     }
 
     fn draw_magnifier(&self, g: &Gfx, bmp: &ID2D1Bitmap, scale: f32) {
@@ -500,7 +693,7 @@ impl Overlay {
             g.rt.DrawRectangle(&dst, &g.white, 1.5 * scale, None);
         }
         let color = self.pixel(cx, cy).map(|(r, gg, b)| format!("  #{r:02X}{gg:02X}{b:02X}")).unwrap_or_default();
-        self.label(g, &format!("{}, {}{}", cx, cy, color), lx, ly + size as f32 + 6.0 * scale, scale);
+        self.label(g, &format!("{}, {}{}   ·   C — копировать цвет", cx, cy, color), lx, ly + size as f32 + 6.0 * scale, scale);
     }
 
     fn pixel(&self, x: i32, y: i32) -> Option<(u8, u8, u8)> {
@@ -521,6 +714,13 @@ impl Overlay {
 
     fn on_mouse_move(&mut self, x: i32, y: i32) {
         self.cursor = (x, y);
+        if let Some((c, _)) = self.brush_resize {
+            // The cursor is on the edge of the circle: its distance from the centre is the radius.
+            let dist = (((x - c.0) as f32).powi(2) + ((y - c.1) as f32).powi(2)).sqrt();
+            self.width = (2.0 * dist / self.hint_factor()).round().clamp(1.0, 40.0);
+            self.redraw();
+            return;
+        }
         match self.mode {
             Mode::Pressing { at } if (x - at.0).abs() > DRAG_THRESHOLD || (y - at.1).abs() > DRAG_THRESHOLD => {
                 self.mode = Mode::Drawing { anchor: at };
@@ -529,14 +729,232 @@ impl Overlay {
             Mode::Drawing { anchor } => self.sel = Rect::from_points(anchor, (x + 1, y + 1)).intersect(&self.bounds),
             Mode::Grabbing { grip, orig, at } => self.sel = geom::apply_grip(&orig, grip, x - at.0, y - at.1, &self.bounds),
             Mode::Annotating => self.extend_pending(x, y),
+            Mode::Lasso => {
+                if let Some(p) = self.poly.as_mut() {
+                    let q = (x as f32 + 0.5, y as f32 + 0.5);
+                    if p.last().is_none_or(|l| (l.0 - q.0).abs() + (l.1 - q.1).abs() >= 2.0) {
+                        p.push(q);
+                    }
+                }
+                self.sync_poly();
+            }
+            Mode::Vertex { i } => {
+                if let Some(p) = self.poly.as_mut() {
+                    if let Some(v) = p.get_mut(i) {
+                        *v = ((x.clamp(self.bounds.l, self.bounds.r)) as f32, (y.clamp(self.bounds.t, self.bounds.b)) as f32);
+                    }
+                }
+                self.sync_poly();
+            }
+            Mode::MovePoly { at } => {
+                let b = lasso::bounds(&self.poly_orig);
+                // Keep the whole outline on screen.
+                let dx = (x - at.0).clamp(self.bounds.l - b.l, self.bounds.r - b.r);
+                let dy = (y - at.1).clamp(self.bounds.t - b.t, self.bounds.b - b.b);
+                self.poly = Some(self.poly_orig.iter().map(|p| (p.0 + dx as f32, p.1 + dy as f32)).collect());
+                self.sync_poly();
+            }
             _ => {}
         }
         self.redraw();
     }
 
+    /// `sel` follows the polygon's bounding box.
+    fn sync_poly(&mut self) {
+        if let Some(p) = &self.poly {
+            self.sel = lasso::bounds(p).intersect(&self.bounds);
+        }
+    }
+
+    /// Buttons of the open direction list: a row beside the long-screenshot button.
+    fn dir_rects(&self) -> Vec<Rect> {
+        if !self.dir_open {
+            return Vec::new();
+        }
+        let bar = self.shape_bar();
+        let Some(btn) = bar.get(crate::ui::SIDE_SCROLL) else { return Vec::new() };
+        let mon = self.monitor_at(btn.l, btn.t);
+        let s = geom::scale_at(&self.monitors, btn.l, btn.t);
+        let (b, n) = (btn.w(), crate::stitch::Dir::ALL.len() as i32);
+        let gap = (12.0 * s).round() as i32;
+        let x = if btn.r + gap + n * b + gap <= mon.r { btn.r + gap } else { btn.l - gap - n * b };
+        (0..n).map(|i| Rect::new(x + i * b, btn.t, x + (i + 1) * b, btn.b)).collect()
+    }
+
+    /// Side panel. Before a selection: the three shape buttons at the top of the monitor
+    /// under the cursor. Afterwards: a vertical panel beside the selection (right, else
+    /// left, else inside) with the shapes and, below a divider, record and long screenshot.
+    fn shape_bar(&self) -> Vec<Rect> {
+        // Not in image mode (a finished long screenshot) or while checking for personal data.
+        if self.full.is_some() || self.redact.is_some() {
+            return Vec::new();
+        }
+        let s = self.scale();
+        let b = (34.0 * s).round() as i32;
+        let gap = (14.0 * s).round() as i32;
+        let n = 3;
+        if matches!(self.mode, Mode::Selected | Mode::Annotating | Mode::Vertex { .. } | Mode::MovePoly { .. } | Mode::Grabbing { .. }) {
+            // Shapes, a divider gap, then the two actions.
+            let (n, sep) = (5, (8.0 * s).round() as i32);
+            let bar = self.toolbar();
+            let (Some(f), Some(l)) = (bar.first(), bar.last()) else { return Vec::new() };
+            let c = ((self.sel.l + self.sel.r) / 2, (self.sel.t + self.sel.b) / 2);
+            let mon = work_area(c.0, c.1).unwrap_or_else(|| self.monitor_at(c.0, c.1));
+            let pad = (6.0 * s).round() as i32;
+            // Keep clear of the markup toolbar (with its panel padding).
+            let tb = Rect::new(f.l - gap, f.t - gap, l.r + gap, l.b + gap);
+            let h = n * b + sep;
+            let top = self.sel.t.max(mon.t + pad);
+            let xs = [self.sel.r + gap, self.sel.l - gap - b, self.sel.r - gap - b];
+            let ys = [top, tb.t - h, tb.b];
+            let col = |x: i32, y: i32| Rect::new(x, y, x + b, y + h);
+            let fits = |r: &Rect| r.l >= mon.l + pad && r.r <= mon.r - pad && r.t >= mon.t + pad && r.b <= mon.b - pad && r.intersect(&tb).is_empty();
+            let (x, y) = xs
+                .iter()
+                .enumerate()
+                // Inside the selection: step in from its top edge too.
+                .flat_map(|(i, &x)| ys.iter().map(move |&y| (x, if i == 2 && y == top { y + gap } else { y })))
+                .find(|&(x, y)| fits(&col(x, y)))
+                .unwrap_or((xs[2].max(mon.l + pad), top + gap));
+            return (0..n)
+                .map(|i| {
+                    let t = y + i * b + if i >= 3 { sep } else { 0 };
+                    Rect::new(x, t, x + b, t + b)
+                })
+                .collect();
+        }
+        let (x, y) = if self.mode == Mode::Hover {
+            let mon = self.monitor_at(self.cursor.0, self.cursor.1);
+            (mon.l + (mon.w() - n * b) / 2, mon.t + (18.0 * s) as i32)
+        } else {
+            return Vec::new();
+        };
+        (0..n).map(|i| Rect::new(x + i * b, y, x + (i + 1) * b, y + b)).collect()
+    }
+
+    fn shape_active(&self) -> [bool; 3] {
+        let points = self.poly.is_some() && self.shape == SelShape::Rect || self.points_next;
+        [self.shape == SelShape::Rect && !points, self.shape == SelShape::Lasso, points]
+    }
+
+    /// Shape button or key: 0 rectangle, 1 lasso, 2 editable points.
+    fn set_shape(&mut self, i: usize) {
+        self.commit_text();
+        let selected = matches!(self.mode, Mode::Selected);
+        match i {
+            0 => {
+                self.shape = SelShape::Rect;
+                self.points_next = false;
+                self.poly = None;
+            }
+            1 => {
+                self.shape = SelShape::Lasso;
+                self.points_next = false;
+                if selected && self.poly.is_none() {
+                    // Lasso replaces a rectangle: draw again.
+                    self.mode = Mode::Hover;
+                    self.sel = Rect::default();
+                }
+            }
+            _ => {
+                if selected {
+                    if self.poly.is_none() {
+                        self.poly = Some(lasso::rect_poly(&self.sel));
+                        self.shape = SelShape::Rect;
+                    } else if self.shape == SelShape::Rect {
+                        // Toggle back to a plain rectangle.
+                        self.poly = None;
+                    }
+                } else {
+                    self.shape = SelShape::Rect;
+                    self.points_next = !self.points_next;
+                }
+                self.tool = None;
+            }
+        }
+        self.redraw();
+    }
+
+    /// F with a markup tool: change the brush size by moving the mouse, as in Blender.
+    /// The circle is anchored so that the cursor starts on its edge; a click or F again
+    /// keeps the size, Esc or the right button restores it. Returns true if F was used.
+    fn toggle_brush_resize(&mut self) -> bool {
+        if self.brush_resize.take().is_some() {
+            self.redraw();
+            return true;
+        }
+        if self.tool.is_none() || self.tool == Some(Tool::Blur) || self.mode != Mode::Selected {
+            return false;
+        }
+        let r = (self.width * self.hint_factor() / 2.0).round() as i32;
+        self.brush_resize = Some(((self.cursor.0 - r, self.cursor.1), self.width));
+        self.redraw();
+        true
+    }
+
+    /// Esc / right button: back to the size before F. Returns true if a resize was on.
+    fn cancel_brush_resize(&mut self) -> bool {
+        let Some((_, width)) = self.brush_resize.take() else { return false };
+        self.width = width;
+        self.redraw();
+        true
+    }
+
+    /// Diameter of the size outline per unit of width for the current tool.
+    fn hint_factor(&self) -> f32 {
+        if self.tool == Some(Tool::Marker) { 4.0 } else { 1.0 }
+    }
+
     fn on_lbutton_down(&mut self, x: i32, y: i32) {
         self.cursor = (x, y);
+        // A click confirms the size being set with F.
+        if self.brush_resize.take().is_some() {
+            self.last_click = None;
+            self.redraw();
+            return;
+        }
         if self.redaction_click(x, y) {
+            return;
+        }
+        if self.palette_open {
+            // The open drop-down takes the click: pick a colour, or just close.
+            if let Some(i) = self.palette_rects().iter().position(|r| r.contains(x, y)) {
+                self.color = annot::PALETTE[i];
+            }
+            self.palette_open = false;
+            self.last_click = None;
+            self.redraw();
+            return;
+        }
+        if self.dir_open {
+            // Same for the direction list: a direction starts the long screenshot.
+            if let Some(i) = self.dir_rects().iter().position(|r| r.contains(x, y)) {
+                self.scroll_dir = Some(crate::stitch::Dir::ALL[i]);
+                self.armed_action = Some(Finish::Scroll);
+            }
+            self.dir_open = false;
+            self.last_click = None;
+            self.redraw();
+            return;
+        }
+        if let Some(i) = self.shape_bar().iter().position(|r| r.contains(x, y)) {
+            match i {
+                crate::ui::SIDE_RECORD => {
+                    if crate::record::is_recording() {
+                        crate::stop_recording();
+                        self.redraw();
+                    } else {
+                        self.armed_action = Some(Finish::Record);
+                    }
+                }
+                crate::ui::SIDE_SCROLL => {
+                    self.commit_text();
+                    self.dir_open = true;
+                    self.redraw();
+                }
+                _ => self.set_shape(i),
+            }
+            self.last_click = None;
             return;
         }
         // Double click (no tool selected): the whole monitor under the cursor.
@@ -545,7 +963,18 @@ impl Overlay {
             let (cx, cy) = unsafe { (GetSystemMetrics(SM_CXDOUBLECLK), GetSystemMetrics(SM_CYDOUBLECLK)) };
             if self.tool.is_none() && t.elapsed().as_millis() <= dbl && (p.0 - x).abs() <= cx && (p.1 - y).abs() <= cy {
                 self.commit_text();
-                self.sel = self.monitor_at(x, y);
+                let mon = self.monitor_at(x, y);
+                match self.before_full.take() {
+                    // Already the whole monitor: back to the selection it replaced.
+                    Some((sel, poly)) if self.sel == mon && self.poly.is_none() => {
+                        self.sel = sel;
+                        self.poly = poly;
+                    }
+                    _ => {
+                        self.before_full = Some((self.sel, self.poly.take()));
+                        self.sel = mon;
+                    }
+                }
                 self.mode = Mode::Selected;
                 self.redraw();
                 return;
@@ -556,10 +985,33 @@ impl Overlay {
                 self.commit_text();
                 match annot::TOOLS.get(i) {
                     Some(&t) => self.tool = if self.tool == Some(t) { None } else { Some(t) },
-                    None => self.color = annot::PALETTE[i - annot::TOOLS.len()],
+                    None => self.palette_open = true,
                 }
                 self.redraw();
                 return;
+            }
+            // Polygon selection without a tool: drag points, add points on edges, move it.
+            if let (Some(poly), None) = (&self.poly, self.tool) {
+                match lasso::hit(poly, (x as f32, y as f32), self.grip_tol() as f32 * 1.5) {
+                    Some(lasso::Hit::Vertex(i)) => {
+                        self.mode = Mode::Vertex { i };
+                        return;
+                    }
+                    Some(lasso::Hit::Mid(i)) => {
+                        if let Some(p) = self.poly.as_mut() {
+                            p.insert(i + 1, (x as f32, y as f32));
+                        }
+                        self.mode = Mode::Vertex { i: i + 1 };
+                        self.redraw();
+                        return;
+                    }
+                    Some(lasso::Hit::Inside) => {
+                        self.poly_orig = poly.clone();
+                        self.mode = Mode::MovePoly { at: (x, y) };
+                        return;
+                    }
+                    None => {}
+                }
             }
             let grip = geom::hit_test(&self.sel, x, y, self.grip_tol());
             // With a tool, drag inside or outside the selection draws (as in Lightshot); only
@@ -569,11 +1021,18 @@ impl Overlay {
                 return;
             }
             self.commit_text();
-            if let Some(grip) = grip {
+            if let (Some(grip), None) = (grip, &self.poly) {
                 self.mode = Mode::Grabbing { grip, orig: self.sel, at: (x, y) };
                 return;
             }
         }
+        if self.shape == SelShape::Lasso {
+            self.poly = Some(vec![(x as f32 + 0.5, y as f32 + 0.5)]);
+            self.mode = Mode::Lasso;
+            self.redraw();
+            return;
+        }
+        self.poly = None;
         self.mode = Mode::Pressing { at: (x, y) };
         self.redraw();
     }
@@ -585,10 +1044,41 @@ impl Overlay {
                 self.last_click = Some((std::time::Instant::now(), at));
                 self.sel = self.hovered_window();
                 self.mode = Mode::Selected;
+                self.points_after_rect();
             }
             Mode::Drawing { .. } | Mode::Grabbing { .. } => {
+                // A click on the selection that did not change it can start a double click.
+                if let Mode::Grabbing { orig, at, .. } = self.mode {
+                    if orig == self.sel {
+                        self.last_click = Some((std::time::Instant::now(), at));
+                    }
+                }
                 self.mode = if self.sel.is_empty() { Mode::Hover } else { Mode::Selected };
+                if self.mode == Mode::Selected {
+                    self.points_after_rect();
+                }
             }
+            Mode::Lasso => {
+                let s = self.scale();
+                let pts = self.poly.take().unwrap_or_default();
+                let simple = lasso::simplify(&pts, 1.5 * s);
+                let b = lasso::bounds(&simple);
+                if simple.len() >= 3 && b.w() > 4 && b.h() > 4 {
+                    self.poly = Some(simple);
+                    self.sync_poly();
+                    self.mode = Mode::Selected;
+                } else {
+                    // A click with the lasso: the window under the cursor, as a rectangle.
+                    self.sel = self.hovered_window();
+                    self.mode = Mode::Selected;
+                }
+            }
+            Mode::MovePoly { at } => {
+                // The double-click test checks the position, so a real move does not count.
+                self.last_click = Some((std::time::Instant::now(), at));
+                self.mode = Mode::Selected;
+            }
+            Mode::Vertex { .. } => self.mode = Mode::Selected,
             Mode::Annotating => {
                 self.mode = Mode::Selected;
                 if let Some(s) = self.pending.take() {
@@ -600,11 +1090,39 @@ impl Overlay {
         self.redraw();
     }
 
+    /// "Points" was chosen before selecting: the rectangle becomes an editable polygon.
+    fn points_after_rect(&mut self) {
+        if self.points_next && !self.sel.is_empty() {
+            self.poly = Some(lasso::rect_poly(&self.sel));
+            self.points_next = false;
+        }
+    }
+
+    /// Right click on a point removes it (a polygon keeps at least 3).
+    fn remove_point_at(&mut self, x: i32, y: i32) -> bool {
+        let tol = self.grip_tol() as f32 * 1.5;
+        let Some(p) = self.poly.as_mut() else { return false };
+        match lasso::hit(p, (x as f32, y as f32), tol) {
+            Some(lasso::Hit::Vertex(i)) => {
+                if p.len() > 3 {
+                    p.remove(i);
+                }
+                self.sync_poly();
+                self.redraw();
+                true
+            }
+            _ => false,
+        }
+    }
+
     // ! --- Markup --- !
 
     fn start_shape(&mut self, tool: Tool, x: i32, y: i32) {
         let p = (x as f32 + 0.5, y as f32 + 0.5);
         let kind = match tool {
+            // A graphics-tablet pen: pressure drives the width and opacity along the stroke.
+            Tool::Pen if self.pen_pressure.is_some() => Kind::Brush(vec![(p.0, p.1, self.pen_pressure.unwrap_or(1.0).max(0.05))]),
+            Tool::Marker if self.pen_pressure.is_some() => Kind::MarkerBrush(vec![(p.0, p.1, self.pen_pressure.unwrap_or(1.0).max(0.05))]),
             Tool::Pen => Kind::Pen(vec![p]),
             Tool::Marker => Kind::Marker(vec![p]),
             Tool::Line => Kind::Line(p, p),
@@ -635,12 +1153,18 @@ impl Overlay {
     }
 
     fn extend_pending(&mut self, x: i32, y: i32) {
+        let pressure = self.pen_pressure;
         let Some(s) = self.pending.as_mut() else { return };
         let p = (x as f32 + 0.5, y as f32 + 0.5);
         let shift = key_down(VK_SHIFT);
         let is_blur = matches!(s.kind, Kind::Blur(_));
         match &mut s.kind {
             Kind::Pen(pts) | Kind::Marker(pts) => pts.push(p),
+            Kind::Brush(pts) | Kind::MarkerBrush(pts) => {
+                // Without a fresh reading (the pen left mid-stroke) keep the last pressure.
+                let last = pts.last().map_or(1.0, |q| q.2);
+                pts.push((p.0, p.1, pressure.map_or(last, |v| v.max(0.05))));
+            }
             Kind::Line(a, b) | Kind::Arrow(a, b) => {
                 *b = p;
                 if shift {
@@ -749,6 +1273,11 @@ impl Overlay {
         if let Some(p) = self.pending.as_mut() {
             p.width = self.width;
         }
+        // Show the size outline now; the timer hides it shortly after the last change.
+        self.size_hint = true;
+        unsafe {
+            SetTimer(Some(self.hwnd), SIZE_HINT_TIMER, SIZE_HINT_MS, None);
+        }
         self.redraw();
     }
 
@@ -837,6 +1366,14 @@ impl Overlay {
 
     fn nudge(&mut self, dx: i32, dy: i32) {
         if self.mode == Mode::Selected {
+            if let Some(p) = self.poly.as_mut() {
+                let b = lasso::bounds(p);
+                let (dx, dy) = (dx.clamp(self.bounds.l - b.l, self.bounds.r - b.r), dy.clamp(self.bounds.t - b.t, self.bounds.b - b.b));
+                p.iter_mut().for_each(|v| *v = (v.0 + dx as f32, v.1 + dy as f32));
+                self.sync_poly();
+                self.redraw();
+                return;
+            }
             self.sel = self.sel.offset(dx, dy).clamp_move(&self.bounds);
         } else {
             // No selection yet: arrows move the cursor for pixel-precise starts.
@@ -856,6 +1393,35 @@ impl Overlay {
     }
 
     fn cursor_for(&self, x: i32, y: i32) -> PCWSTR {
+        if self.palette_open {
+            return if self.palette_rects().iter().any(|r| r.contains(x, y)) { IDC_HAND } else { IDC_ARROW };
+        }
+        if self.dir_open {
+            return if self.dir_rects().iter().any(|r| r.contains(x, y)) { IDC_HAND } else { IDC_ARROW };
+        }
+        if self.shape_bar().iter().any(|r| r.contains(x, y)) || self.toolbar_visible() && self.toolbar().iter().any(|r| r.contains(x, y)) {
+            return IDC_HAND;
+        }
+        // With a markup tool the selection is a canvas: no "move" cursor over it. Only the
+        // edge grips of a rectangle still resize.
+        if self.tool.is_some() && self.toolbar_visible() {
+            return match geom::hit_test(&self.sel, x, y, self.grip_tol()) {
+                Some(Grip::Edge { l, t, r, b }) if self.poly.is_none() && self.mode == Mode::Selected => match (l || r, t || b) {
+                    (true, true) if (l && t) || (r && b) => IDC_SIZENWSE,
+                    (true, true) => IDC_SIZENESW,
+                    (true, false) => IDC_SIZEWE,
+                    _ => IDC_SIZENS,
+                },
+                _ => IDC_CROSS,
+            };
+        }
+        if let (Some(p), Mode::Selected, None) = (&self.poly, self.mode, self.tool) {
+            return match lasso::hit(p, (x as f32, y as f32), self.grip_tol() as f32 * 1.5) {
+                Some(lasso::Hit::Vertex(_)) | Some(lasso::Hit::Mid(_)) => IDC_HAND,
+                Some(lasso::Hit::Inside) => IDC_SIZEALL,
+                None => IDC_CROSS,
+            };
+        }
         if !matches!(self.mode, Mode::Selected) {
             return IDC_CROSS;
         }
@@ -879,7 +1445,10 @@ impl Overlay {
             return None;
         }
         self.commit_text();
-        let (w, h, bgra) = self.render_output(&target)?;
+        let (w, h, mut bgra) = self.render_output(&target)?;
+        // Free-form selection: outside the outline becomes transparent (white for apps
+        // that ignore alpha).
+        let masked = self.poly.as_ref().filter(|p| p.len() >= 3).map(|p| lasso::mask(&mut bgra, w as usize, h as usize, (target.l, target.t), p)).is_some();
         let img = Arc::new(Image { w, h, bgra });
         let t_crop = t0.elapsed();
         self.hide();
@@ -887,7 +1456,13 @@ impl Overlay {
         let owner = self.owner;
         match action {
             Finish::Copy => {
-                let ok = if clipboard::is_huge(&img) { clipboard::set_png_only(owner, &img) } else { clipboard::set_image(owner, img.clone()) };
+                let ok = if clipboard::is_huge(&img) {
+                    clipboard::set_png_only(owner, &img)
+                } else if masked {
+                    clipboard::set_image_alpha(owner, img.clone())
+                } else {
+                    clipboard::set_image(owner, img.clone())
+                };
                 log::info!(
                     "metric: ctrl+c->clipboard {:.1} ms (crop {:.1}, hide {:.1}; {}x{}, ok={ok})",
                     t0.elapsed().as_secs_f64() * 1000.0,
@@ -921,14 +1496,18 @@ impl Overlay {
             }
             Finish::SaveAs => Some(Box::new(move || {
                 if let Some(path) = save_dialog(owner) {
-                    let png = crate::imageio::encode_png(&img, png::Compression::Balanced);
+                    let png = if masked { crate::imageio::encode_png_rgba(&img, png::Compression::Balanced) } else { crate::imageio::encode_png(&img, png::Compression::Balanced) };
                     if let Err(e) = std::fs::write(&path, png) {
                         log::error!("save {} failed: {e}", path.display());
                     }
                 }
                 history::add_async(img, "capture");
             })),
-            Finish::Scroll => Some(Box::new(move || crate::scroll::start(target))),
+            Finish::Scroll => {
+                // Picked from the side button's list, or the configured one for the key.
+                let dir = self.scroll_dir.take().unwrap_or_else(|| crate::stitch::Dir::parse(&config::current().scroll_capture.direction));
+                Some(Box::new(move || crate::scroll::start(target, dir)))
+            }
             Finish::Record => {
                 // The area, not the pixels: recording grabs live frames.
                 let cfg = config::current().record;
@@ -937,6 +1516,8 @@ impl Overlay {
                         i.rec_rect = Some(r);
                         i.request_render();
                     });
+                    // Pause / stop buttons next to the area.
+                    crate::recbar::show(r);
                     // Tick the timer and blinking dot of the REC label.
                     std::thread::spawn(|| {
                         while crate::record::is_recording() {
@@ -960,6 +1541,21 @@ impl Overlay {
                 }
             })),
         }
+    }
+}
+
+/// Path through `pts` (screen coordinates) in window coordinates.
+fn poly_geometry(factory: &ID2D1Factory, pts: &[lasso::Pt], o: (f32, f32), closed: bool) -> Option<ID2D1PathGeometry> {
+    unsafe {
+        let geo = factory.CreatePathGeometry().ok()?;
+        let sink = geo.Open().ok()?;
+        let v = |p: &lasso::Pt| Vector2::new(p.0 - o.0, p.1 - o.1);
+        sink.BeginFigure(v(pts.first()?), D2D1_FIGURE_BEGIN_FILLED);
+        let rest: Vec<Vector2> = pts[1..].iter().map(v).collect();
+        sink.AddLines(&rest);
+        sink.EndFigure(if closed { D2D1_FIGURE_END_CLOSED } else { D2D1_FIGURE_END_OPEN });
+        sink.Close().ok()?;
+        Some(geo)
     }
 }
 
@@ -1016,10 +1612,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_LBUTTONUP => {
                 let _ = ReleaseCapture();
                 with(|o| o.on_lbutton_up());
+                // A side button (record, long screenshot) acts on release.
+                if let Some(Some(action)) = with(|o| o.armed_action.take()) {
+                    finish(action, Instant::now());
+                }
                 LRESULT(0)
             }
+            // Pen (graphics tablet): remember its pressure, then let Windows turn the
+            // event into the usual mouse messages, which do the drawing.
+            WM_POINTERDOWN | WM_POINTERUPDATE => {
+                if let Some(p) = annot::pen_pressure(wp) {
+                    with(|o| o.pen_pressure = Some(p));
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_POINTERLEAVE => {
+                with(|o| o.pen_pressure = None);
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             WM_RBUTTONUP => {
-                with(|o| o.hide());
+                // The right button cancels a size change started with F.
+                if with(|o| o.cancel_brush_resize()) == Some(true) {
+                    return LRESULT(0);
+                }
+                let (x, y) = lparam_pt(hwnd, lp);
+                if with(|o| o.remove_point_at(x, y)) != Some(true) {
+                    with(|o| o.hide());
+                }
                 LRESULT(0)
             }
             WM_SETCURSOR => {
@@ -1035,6 +1654,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let ctrl = key_down(VK_CONTROL);
                 let shift = key_down(VK_SHIFT);
                 let step = if shift { 10 } else { 1 };
+                // Esc closes the colour drop-down first.
+                if vk == VK_ESCAPE && with(|o| std::mem::take(&mut o.palette_open) | std::mem::take(&mut o.dir_open) | o.cancel_brush_resize()).unwrap_or(false) {
+                    with(|o| o.redraw());
+                    return LRESULT(0);
+                }
                 let typing = with(|o| o.is_typing()).unwrap_or(false);
                 if typing && !ctrl {
                     // Text tool: Esc and Enter finish the text; the rest arrives as WM_CHAR.
@@ -1063,6 +1687,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if config::hotkey_is(&cfg.scroll_capture.key, vk.0 as u32, ctrl, shift, alt) && with(|o| o.full.is_none()).unwrap_or(false) {
                     finish(Finish::Scroll, t0);
                     return LRESULT(0);
+                }
+                // Eyedropper: C copies the colour under the cursor as #RRGGBB, Shift+C as rgb(r, g, b).
+                if vk == VK_C && !ctrl && !alt && with(|o| o.magnifier_visible()).unwrap_or(false) {
+                    with(|o| o.copy_color(shift));
+                    return LRESULT(0);
+                }
+                // F with a markup tool sets the brush size (without a tool it is the lasso).
+                if vk == VK_F && !ctrl && !alt && with(|o| o.toggle_brush_resize()) == Some(true) {
+                    return LRESULT(0);
+                }
+                if !ctrl && !alt && with(|o| o.full.is_none() && matches!(o.mode, Mode::Hover | Mode::Selected)).unwrap_or(false) {
+                    let i = match vk {
+                        VK_Q => Some(0),
+                        VK_F => Some(1),
+                        VK_V => Some(2),
+                        _ => None,
+                    };
+                    if let Some(i) = i {
+                        with(|o| o.set_shape(i));
+                        return LRESULT(0);
+                    }
                 }
                 if with(|o| o.markup_key(vk, ctrl)).unwrap_or(false) {
                     return LRESULT(0);
@@ -1104,6 +1749,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_MOUSEWHEEL => {
                 let delta = (wp.0 >> 16) as u16 as i16;
                 with(|o| o.set_width(if delta > 0 { 1.0 } else { -1.0 }));
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == SIZE_HINT_TIMER => {
+                let _ = KillTimer(Some(hwnd), SIZE_HINT_TIMER);
+                with(|o| {
+                    o.size_hint = false;
+                    o.redraw();
+                });
                 LRESULT(0)
             }
             WM_KILLFOCUS => LRESULT(0),

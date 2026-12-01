@@ -25,6 +25,8 @@ const CLASS: PCWSTR = w!("Shelf.Ink");
 const TIMER_ANIM: usize = 1;
 const WM_APP_RENDER: u32 = WM_APP + 30;
 const FADE_TIME: Duration = Duration::from_millis(600);
+/// Cursor travel (px) before a held key starts a stroke; same as the Caps Lock tap tolerance.
+const ARM_SLOP: i32 = 4;
 
 #[derive(Debug, Clone)]
 pub struct Stroke {
@@ -71,6 +73,9 @@ pub struct Ink {
     bounds: Rect,
     strokes: Vec<Stroke>,
     current: Option<Stroke>,
+    /// Hold key is down but the cursor has not moved yet: start point and `permanent`.
+    /// Nothing is drawn until it moves, so a stray key press leaves no dot.
+    armed: Option<(i32, i32, bool)>,
     pub color: u32,
     pub width: f32,
     pub fade_delay: Duration,
@@ -140,6 +145,7 @@ pub fn init() {
             bounds: vs,
             strokes: Vec::new(),
             current: None,
+            armed: None,
             color: annot::PALETTE[0],
             width: 4.0,
             fade_delay: Duration::from_millis(2500),
@@ -251,6 +257,12 @@ impl Ink {
         }
     }
 
+    /// Hold-to-draw start: the stroke only begins once the cursor leaves `ARM_SLOP`.
+    pub fn arm(&mut self, x: i32, y: i32, permanent: bool) {
+        self.end();
+        self.armed = Some((x, y, permanent));
+    }
+
     pub fn begin(&mut self, x: i32, y: i32, permanent: bool) {
         self.end();
         self.current = Some(Stroke { pts: vec![(x as f32, y as f32)], color: self.color, width: self.width, permanent, ended: None });
@@ -269,6 +281,7 @@ impl Ink {
 
     /// Finishes the current stroke. `permanent` upgrades it (modifier held at release).
     pub fn end_with(&mut self, permanent: bool) {
+        self.armed = None;
         if let Some(mut s) = self.current.take() {
             s.permanent |= permanent;
             s.ended = Some(Instant::now());
@@ -284,6 +297,7 @@ impl Ink {
     pub fn clear(&mut self) {
         self.strokes.clear();
         self.current = None;
+        self.armed = None;
         self.markers.clear();
         self.request_render();
     }
@@ -295,6 +309,11 @@ impl Ink {
         self.cursor = (x, y);
         if self.laser {
             self.trail.push((x as f32, y as f32, Instant::now()));
+        }
+        if let Some((ax, ay, permanent)) = self.armed {
+            if (x - ax).abs() > ARM_SLOP || (y - ay).abs() > ARM_SLOP {
+                self.begin(ax, ay, permanent);
+            }
         }
         if self.current.is_some() {
             self.add_point(x, y);
@@ -538,12 +557,20 @@ impl Ink {
                     dc.DrawRectangle(&fr, &red, 2.0 * s, None);
                     // Pill above the area: blinking red dot, elapsed time, how to stop.
                     let secs = crate::record::elapsed().map(|d| d.as_secs()).unwrap_or(0);
-                    let label = format!("      {}:{:02}   ·   {} — стоп", secs / 60, secs % 60, crate::config::current().record.stop);
+                    let paused = crate::record::is_paused();
+                    let stop = crate::config::current().record.stop;
+                    let label = match (paused, stop.is_empty()) {
+                        (true, _) => format!("      {}:{:02}   ·   пауза", secs / 60, secs % 60),
+                        // The stop key is switched off: the floating bar still stops it.
+                        (false, true) => format!("      {}:{:02}", secs / 60, secs % 60),
+                        (false, false) => format!("      {}:{:02}   ·   {stop} — стоп", secs / 60, secs % 60),
+                    };
                     let (_, ph) = crate::ui::pill_size(&g.res, &label, s);
                     let top = if r.t as f32 - b - ph - 6.0 * s >= self.bounds.t as f32 { r.t as f32 - b - ph - 6.0 * s } else { r.b as f32 + b + 6.0 * s };
                     let (x, y) = (r.l as f32 - b - o.0, top - o.1);
                     crate::ui::pill(dc, &g.res, &label, x, y, s, 0xFFFFFF);
-                    let on = crate::record::elapsed().is_none_or(|d| d.as_millis() % 1000 < 600);
+                    // Blinks while recording, steady while paused.
+                    let on = paused || crate::record::elapsed().is_none_or(|d| d.as_millis() % 1000 < 600);
                     if on {
                         dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(x + 14.0 * s, y + ph / 2.0), radiusX: 4.5 * s, radiusY: 4.5 * s }, &red);
                     }

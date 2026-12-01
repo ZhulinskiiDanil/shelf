@@ -5,7 +5,7 @@
 use crate::clipboard::Image;
 use crate::geom::Rect;
 use crate::ink::{Gpu, create_gpu};
-use crate::stitch::{Step, Stitcher};
+use crate::stitch::{Dir, Step, Stitcher};
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -46,20 +46,22 @@ thread_local! {
     static WIN: RefCell<Option<FrameWin>> = const { RefCell::new(None) };
 }
 
-/// Starts a session for `rect` (virtual-screen pixels). UI thread.
-pub fn start(rect: Rect) {
+/// Starts a session for `rect` (virtual-screen pixels); the content continues towards
+/// `dir`. UI thread.
+pub fn start(rect: Rect, dir: Dir) {
     if ACTIVE.swap(true, Ordering::Relaxed) {
         return;
     }
     COPY.store(false, Ordering::Relaxed);
     STOP.store(false, Ordering::Relaxed);
     TOO_FAST.store(false, Ordering::Relaxed);
-    HEIGHT.store(rect.h() as u32, Ordering::Relaxed);
+    HEIGHT.store(if dir.horizontal() { rect.w() } else { rect.h() } as u32, Ordering::Relaxed);
     let cfg = crate::config::current().scroll_capture;
     MANUAL.store(cfg.mode.eq_ignore_ascii_case("manual"), Ordering::Relaxed);
+    log::info!("scroll capture: {dir:?}, {}", cfg.mode);
     show_frame(rect);
     std::thread::spawn(move || {
-        let result = run(rect, &cfg);
+        let result = run(rect, &cfg, dir);
         ACTIVE.store(false, Ordering::Relaxed);
         crate::run_on_main(move || {
             hide_frame();
@@ -95,10 +97,18 @@ fn grab(rect: &Rect, dc: HDC, bits: *const u8) -> Vec<u8> {
     }
 }
 
-fn wheel(notches: i32) {
+/// Wheel input that moves the view `notches` towards `dir` (negative: back).
+fn wheel(dir: Dir, notches: i32) {
+    // Vertical wheel: positive is up. Horizontal wheel: positive is right.
+    let (flag, sign) = match dir {
+        Dir::Down => (MOUSEEVENTF_WHEEL, -1),
+        Dir::Up => (MOUSEEVENTF_WHEEL, 1),
+        Dir::Right => (MOUSEEVENTF_HWHEEL, 1),
+        Dir::Left => (MOUSEEVENTF_HWHEEL, -1),
+    };
     let input = INPUT {
         r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 { mi: MOUSEINPUT { mouseData: (notches * WHEEL_DELTA as i32) as u32, dwFlags: MOUSEEVENTF_WHEEL, ..Default::default() } },
+        Anonymous: INPUT_0 { mi: MOUSEINPUT { mouseData: (sign * notches * WHEEL_DELTA as i32) as u32, dwFlags: flag, ..Default::default() } },
     };
     unsafe {
         SendInput(&[input], size_of::<INPUT>() as i32);
@@ -116,13 +126,18 @@ fn update_label() {
     });
 }
 
-fn run(rect: Rect, cfg: &crate::config::ScrollCapture) -> Option<Image> {
+fn run(rect: Rect, cfg: &crate::config::ScrollCapture, dir: Dir) -> Option<Image> {
     let (w, h) = (rect.w(), rect.h());
     if w < 16 || h < 16 {
         return None;
     }
     let s = crate::geom::scale_at(&crate::capture::monitors(), rect.l, rect.t);
-    let skip_right = ((20.0 * s) as usize).min(w as usize / 4);
+    // Frames are turned so that new content always appears at the bottom (see
+    // `stitch::to_down`); `sw` × `sh` is a frame in that orientation. The scrollbar of
+    // the scrolled direction then sits on the right edge, which is skipped when matching.
+    let (sw, sh) = if dir.horizontal() { (h as usize, w as usize) } else { (w as usize, h as usize) };
+    let skip_right = ((20.0 * s) as usize).min(sw / 4);
+    let turn = |px: Vec<u8>| if dir == Dir::Down { px } else { crate::stitch::to_down(&px, w as usize, h as usize, dir).2 };
     unsafe {
         let screen = GetDC(None);
         let dc = CreateCompatibleDC(Some(screen));
@@ -138,11 +153,11 @@ fn run(rect: Rect, cfg: &crate::config::ScrollCapture) -> Option<Image> {
         let mut saved_cursor = POINT::default();
         let _ = GetCursorPos(&mut saved_cursor);
         let center = (rect.l + w / 2, rect.t + h / 2);
-        let first = grab(&rect, dc, bits as *const u8);
-        let mut st = Stitcher::new(&first, w as usize, h as usize, skip_right);
+        let first = turn(grab(&rect, dc, bits as *const u8));
+        let mut st = Stitcher::new(&first, sw, sh, skip_right);
         let step = cfg.step.clamp(1, 20) as i32;
         let settle = Duration::from_millis(cfg.settle_ms.clamp(30, 2000));
-        let max_h = cfg.max_height.clamp(h as u32, 100_000) as usize;
+        let max_h = cfg.max_height.clamp(sh as u32, 100_000) as usize;
         let mut unchanged = 0;
         let mut scrolled: i32 = 0;
         let mut progressed = false;
@@ -165,11 +180,11 @@ fn run(rect: Rect, cfg: &crate::config::ScrollCapture) -> Option<Image> {
                 std::thread::sleep(Duration::from_millis(80));
             } else {
                 let _ = SetCursorPos(center.0, center.1);
-                wheel(-step);
+                wheel(dir, step);
                 scrolled += step;
                 std::thread::sleep(settle);
             }
-            let frame = grab(&rect, dc, bits as *const u8);
+            let frame = turn(grab(&rect, dc, bits as *const u8));
             match st.push(&frame) {
                 Step::Added(_) => {
                     unchanged = 0;
@@ -217,7 +232,7 @@ fn run(rect: Rect, cfg: &crate::config::ScrollCapture) -> Option<Image> {
                 let mut left = scrolled;
                 while left > 0 {
                     let n = left.min(10);
-                    wheel(n);
+                    wheel(dir, -n);
                     left -= n;
                     std::thread::sleep(Duration::from_millis(15));
                 }
@@ -231,6 +246,8 @@ fn run(rect: Rect, cfg: &crate::config::ScrollCapture) -> Option<Image> {
         let (ow, oh, mut px) = st.finish();
         let oh = oh.min(max_h);
         px.truncate(ow * oh * 4);
+        // Back to the screen's orientation.
+        let (ow, oh, px) = crate::stitch::from_down(px, ow, oh, dir);
         Some(Image { w: ow as u32, h: oh as u32, bgra: px })
     }
 }

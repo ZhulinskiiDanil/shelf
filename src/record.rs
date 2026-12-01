@@ -15,11 +15,39 @@ use windows::core::*;
 
 pub struct Session {
     stop: std::sync::Arc<AtomicBool>,
+    /// While set, the thread writes neither frames nor sound.
+    pause: std::sync::Arc<AtomicBool>,
     thread: std::thread::JoinHandle<std::result::Result<(PathBuf, Image, u32), String>>,
     started: Instant,
+    /// Finished pauses, and the start of the current one.
+    paused_total: Duration,
+    paused_at: Option<Instant>,
 }
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+
+/// Pauses or resumes; returns the new state (None when nothing is being recorded).
+pub fn toggle_pause() -> Option<bool> {
+    let mut g = SESSION.lock().unwrap();
+    let s = g.as_mut()?;
+    let paused = match s.paused_at.take() {
+        Some(t) => {
+            s.paused_total += t.elapsed();
+            false
+        }
+        None => {
+            s.paused_at = Some(Instant::now());
+            true
+        }
+    };
+    s.pause.store(paused, Ordering::Relaxed);
+    log::info!("record: {}", if paused { "paused" } else { "resumed" });
+    Some(paused)
+}
+
+pub fn is_paused() -> bool {
+    SESSION.lock().unwrap().as_ref().is_some_and(|s| s.paused_at.is_some())
+}
 
 /// H.264 needs even dimensions; shrink by one pixel where necessary.
 pub fn even_rect(r: &Rect) -> Rect {
@@ -31,9 +59,12 @@ pub fn bitrate(w: i32, h: i32, fps: u32) -> u32 {
     ((w as f64 * h as f64 * fps as f64 * 0.12) as u32).clamp(1_000_000, 40_000_000)
 }
 
-/// Time since the recording started.
+/// Recorded time so far (pauses excluded).
 pub fn elapsed() -> Option<Duration> {
-    SESSION.lock().unwrap().as_ref().map(|s| s.started.elapsed())
+    SESSION.lock().unwrap().as_ref().map(|s| {
+        let paused = s.paused_total + s.paused_at.map_or(Duration::ZERO, |t| t.elapsed());
+        s.started.elapsed().saturating_sub(paused)
+    })
 }
 
 pub fn is_recording() -> bool {
@@ -74,10 +105,12 @@ pub fn start(rect: Rect, fps: u32, cursor: bool, audio: AudioSources) -> Option<
     }
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
+    let pause = std::sync::Arc::new(AtomicBool::new(false));
+    let pause_flag = pause.clone();
     let fps = fps.clamp(5, 60);
     let path = std::env::temp_dir().join(format!("shelf-rec-{}.mp4", std::process::id()));
-    let thread = std::thread::spawn(move || run(rect, path, fps, cursor, audio, &flag));
-    *s = Some(Session { stop, thread, started: Instant::now() });
+    let thread = std::thread::spawn(move || run(rect, path, fps, cursor, audio, &flag, &pause_flag));
+    *s = Some(Session { stop, pause, thread, started: Instant::now(), paused_total: Duration::ZERO, paused_at: None });
     log::info!("record: started {}x{} @ {fps} fps", rect.w(), rect.h());
     Some(rect)
 }
@@ -86,7 +119,7 @@ pub fn start(rect: Rect, fps: u32, cursor: bool, audio: AudioSources) -> Option<
 pub fn stop() -> Option<std::result::Result<(PathBuf, Image), String>> {
     let s = SESSION.lock().unwrap().take()?;
     s.stop.store(true, Ordering::Relaxed);
-    let secs = s.started.elapsed().as_secs_f32();
+    let secs = s.started.elapsed().saturating_sub(s.paused_total + s.paused_at.map_or(Duration::ZERO, |t| t.elapsed())).as_secs_f32();
     Some(match s.thread.join() {
         Ok(Ok((p, first, frames))) => {
             log::info!("record: {frames} frames in {secs:.1} s");
@@ -105,7 +138,7 @@ fn pack(hi: u32, lo: u32) -> u64 {
     ((hi as u64) << 32) | lo as u64
 }
 
-fn run(rect: Rect, path: PathBuf, fps: u32, cursor: bool, audio: AudioSources, stop: &AtomicBool) -> std::result::Result<(PathBuf, Image, u32), String> {
+fn run(rect: Rect, path: PathBuf, fps: u32, cursor: bool, audio: AudioSources, stop: &AtomicBool, pause: &AtomicBool) -> std::result::Result<(PathBuf, Image, u32), String> {
     let e = |e: Error| e.to_string();
     let (w, h) = (rect.w(), rect.h());
     unsafe {
@@ -162,9 +195,23 @@ fn run(rect: Rect, path: PathBuf, fps: u32, cursor: bool, audio: AudioSources, s
         let mut first: Option<Image> = None;
         let mut n: u32 = 0;
         let mut result = Ok(());
+        // The video's clock is wall time minus pauses, so a pause leaves no gap in the file.
+        let mut paused = Duration::ZERO;
         while !stop.load(Ordering::Relaxed) {
-            let due = start + period * n;
-            let now = Instant::now();
+            if pause.load(Ordering::Relaxed) {
+                let p0 = Instant::now();
+                while pause.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(30));
+                    // Sound captured during the pause is not part of the recording.
+                    for s in &sources {
+                        s.queue.lock().unwrap().clear();
+                    }
+                }
+                paused += p0.elapsed();
+                continue;
+            }
+            let due = period * n;
+            let now = start.elapsed().saturating_sub(paused);
             if due > now {
                 std::thread::sleep(due - now);
             }
@@ -178,26 +225,27 @@ fn run(rect: Rect, path: PathBuf, fps: u32, cursor: bool, audio: AudioSources, s
                 first = Some(Image { w: w as u32, h: h as u32, bgra: px.to_vec() });
             }
             // Timestamp by wall clock so dropped frames do not speed the video up.
-            let t = (start.elapsed().as_nanos() / 100) as i64;
+            let clock = start.elapsed().saturating_sub(paused);
+            let t = (clock.as_nanos() / 100) as i64;
             if let Err(err) = write_frame(&writer, stream, px, t, dur100ns) {
                 result = Err(err.to_string());
                 break;
             }
             if let Some(a) = astream {
-                if let Err(err) = pump_audio(&writer, a, &sources, &mut apos, start.elapsed(), false) {
+                if let Err(err) = pump_audio(&writer, a, &sources, &mut apos, clock, false) {
                     result = Err(err.to_string());
                     break;
                 }
             }
             n += 1;
             // If we fell behind (slow encoder), skip ahead instead of bursting.
-            let behind = start.elapsed().as_secs_f64() / period.as_secs_f64();
+            let behind = start.elapsed().saturating_sub(paused).as_secs_f64() / period.as_secs_f64();
             if behind as u32 > n + 1 {
                 n = behind as u32;
             }
         }
         if let Some(a) = astream {
-            let _ = pump_audio(&writer, a, &sources, &mut apos, start.elapsed(), true);
+            let _ = pump_audio(&writer, a, &sources, &mut apos, start.elapsed().saturating_sub(paused), true);
         }
         drop(sources);
         SelectObject(dc, old);

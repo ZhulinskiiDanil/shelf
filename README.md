@@ -42,7 +42,7 @@ All hotkeys are defaults and can be changed in Settings, which also reports conf
 | `Ctrl+Alt+B` | Thinking board | `board.hotkey` |
 | Hold `Ctrl+Alt+V` | Dictation: record while held, text to the clipboard on release | `dictation.hold` |
 | `Ctrl+Alt+R` | Stop area recording | `record.stop` |
-| `Ctrl+Alt+X` | Toggle the clipboard chip (what was just copied, shown next to the cursor) | `clipboard_chip.toggle` |
+| `Ctrl+Alt+X` | Toggle the clipboard chip (what was just copied, shown next to the cursor; a copied folder path stays put — click it to open the folder) | `clipboard_chip.toggle` |
 | `Ctrl+Shift+V` | Text history picker (type to filter, `Enter` pastes, `Shift+Enter` copies, `Ctrl+P` pins, `Del` deletes) | `text_history.picker` |
 | `Ctrl+Alt+P` | Pause / resume text history | `text_history.pause` |
 | `Ctrl+Alt+H` | After a background warning: replace the copied image with the redacted one | `redaction.hide_hotkey` |
@@ -52,6 +52,8 @@ All hotkeys are defaults and can be changed in Settings, which also reports conf
 | Keys | Action |
 |---|---|
 | Drag · click · double click | Select area · select the window under the cursor · select the whole monitor |
+| `C` · `Shift+C` (before selecting) | Eyedropper: copy the colour under the cursor as `#RRGGBB` · `rgb(r, g, b)` |
+| `Q` · `F` · `V` (or the shape panel) | Rectangle · lasso (free-form; outside becomes transparent) · editable points: drag a point, drag an edge midpoint to add one, right-click a point to remove it, drag inside to move |
 | Drag edges, corners, inside | Resize / move the selection |
 | `←` `↑` `→` `↓` (`Shift` ×10) | Nudge the selection by 1 px |
 | `Ctrl+C` | Copy image and close |

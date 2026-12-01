@@ -213,3 +213,21 @@ mod tests {
         assert_eq!((same.w, same.h), (4, 2));
     }
 }
+
+/// PNG with the alpha channel (free-form selections: transparent outside the outline).
+pub fn encode_png_rgba(img: &Image, compression: png::Compression) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity((img.w * img.h * 4) as usize);
+    for px in img.bgra.chunks_exact(4) {
+        rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    }
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, img.w, img.h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(compression);
+        let mut wr = enc.write_header().expect("png header");
+        wr.write_image_data(&rgba).expect("png data");
+    }
+    out
+}

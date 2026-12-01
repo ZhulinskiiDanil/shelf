@@ -21,7 +21,8 @@ pub enum Content {
     /// Password managers mark their copies as private: show only that something was copied.
     Locked,
     Color { rgba: [u8; 4], text: String },
-    Files { icon: Option<Image>, name: String, detail: String },
+    /// `open`: a single folder; the chip then stays put and opens it on click.
+    Files { icon: Option<Image>, name: String, detail: String, open: Option<std::path::PathBuf> },
     Url { domain: String, rest: String },
     Json { title: String, keys: String },
     Picture { thumb: Image, w: u32, h: u32 },
@@ -228,15 +229,16 @@ fn describe_paths(paths: &[String]) -> Option<Content> {
     let icon = file_icon(&paths[0]);
     let first_name = first.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| paths[0].clone());
     if paths.len() == 1 {
+        let is_dir = first.is_dir();
         let detail = match std::fs::metadata(first) {
-            Ok(m) if m.is_dir() => "папка".to_string(),
+            Ok(m) if m.is_dir() => "папка  ·  нажмите, чтобы открыть".to_string(),
             Ok(m) => human_size(m.len()),
             Err(_) => String::new(),
         };
-        return Some(Content::Files { icon, name: first_name, detail });
+        return Some(Content::Files { icon, name: first_name, detail, open: is_dir.then(|| first.to_path_buf()) });
     }
     let total: u64 = paths.iter().filter_map(|p| std::fs::metadata(p).ok()).filter(|m| m.is_file()).map(|m| m.len()).sum();
-    Some(Content::Files { icon, name: first_name + " …", detail: format!("{} · {}", plural(paths.len(), "файл", "файла", "файлов"), human_size(total)) })
+    Some(Content::Files { icon, name: first_name + " …", detail: format!("{} · {}", plural(paths.len(), "файл", "файла", "файлов"), human_size(total)), open: None })
 }
 
 fn describe(raw: Raw) -> Content {
@@ -393,14 +395,39 @@ pub fn show(content: Content, at: (i32, i32)) {
     with_win(|w| {
         w.chip = Some(ChipState { content, at, fade_start: None, bmp: None, offset: None });
         let ms = crate::config::current().clipboard_chip.duration_ms.clamp(200, 10_000) as u32;
+        let clickable = matches!(w.chip.as_ref().map(|c| &c.content), Some(Content::Files { open: Some(_), .. }));
+        // Long enough to reach it with the mouse.
+        let ms = if clickable { ms.max(4000) } else { ms };
+        set_clickable(w.hwnd, clickable);
         unsafe {
             let _ = KillTimer(Some(w.hwnd), TIMER_FADE);
             let _ = KillTimer(Some(w.hwnd), TIMER_HIDE);
             SetTimer(Some(w.hwnd), TIMER_HIDE, ms, None);
-            SetTimer(Some(w.hwnd), TIMER_FOLLOW, 8, None);
+            if !clickable {
+                SetTimer(Some(w.hwnd), TIMER_FOLLOW, 8, None);
+            }
         }
         w.render();
     });
+}
+
+fn folder_of(w: &Win) -> Option<std::path::PathBuf> {
+    match w.chip.as_ref().map(|c| &c.content) {
+        Some(Content::Files { open: Some(p), .. }) => Some(p.clone()),
+        _ => None,
+    }
+}
+
+/// Click-through normally; a folder chip takes clicks (still never activated).
+fn set_clickable(hwnd: HWND, on: bool) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let t = WS_EX_TRANSPARENT.0 as isize;
+        let new = if on { ex & !t } else { ex | t };
+        if new != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new);
+        }
+    }
 }
 
 impl Win {
@@ -498,6 +525,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_TIMER if wp.0 == TIMER_FADE => {
                 with_win(|w| w.render());
+                LRESULT(0)
+            }
+            WM_NCHITTEST if with_win(|w| folder_of(w).is_some()) == Some(true) => LRESULT(HTCLIENT as isize),
+            WM_SETCURSOR if with_win(|w| folder_of(w).is_some()) == Some(true) => {
+                let _ = SetCursor(LoadCursorW(None, IDC_HAND).ok());
+                LRESULT(1)
+            }
+            WM_LBUTTONUP => {
+                if let Some(Some(dir)) = with_win(|w| {
+                    let d = folder_of(w);
+                    w.hide();
+                    d
+                }) {
+                    crate::shell_open(&dir);
+                }
                 LRESULT(0)
             }
             WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),

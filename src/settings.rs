@@ -17,6 +17,22 @@ const ID_SAVE: i32 = 901;
 const ID_OPEN: i32 = 902;
 const ID_CLOSE: i32 = 903;
 const ID_FIELD: i32 = 1000;
+/// On/off switches next to hotkey fields: `ID_TOGGLE + field index`.
+const ID_TOGGLE: i32 = 3000;
+const TIMER_INFO: usize = 77;
+
+/// Controls of one field.
+struct Ctl {
+    /// Text label (none for switch rows, which draw their own).
+    label: HWND,
+    /// EDIT, switch button or drop-down button, by field kind.
+    editor: HWND,
+    /// Value shown when the window opened (or after the last save).
+    orig: String,
+    /// On/off switch of a hotkey field (invalid for other kinds).
+    toggle: HWND,
+    toggle_orig: bool,
+}
 
 struct Settings {
     hwnd: HWND,
@@ -25,10 +41,17 @@ struct Settings {
     /// Page heading above the fields.
     title: HWND,
     title_font: HFONT,
-    /// Per field: (label, editor, value shown when the window opened).
-    controls: Vec<(HWND, HWND, String)>,
+    controls: Vec<Ctl>,
     font: HFONT,
 }
+
+/// Index of the page being shown.
+static PAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Label of the field that is locked right now (drawn muted), or 0.
+static LOCKED_LABEL: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// Where the "why is this locked" icon was painted (client coordinates).
+static INFO_RECT: std::sync::Mutex<Option<RECT>> = std::sync::Mutex::new(None);
+static INFO_HOVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 thread_local! {
     static SETTINGS: RefCell<Option<Settings>> = const { RefCell::new(None) };
@@ -81,24 +104,28 @@ pub fn open() {
 
 /// Loads the current config into the controls and shows known problems.
 fn refresh() {
-    let cfg = crate::config::current();
+    // The file's own values: a switched-off hotkey still shows its key.
+    let cfg = crate::config::raw();
     SETTINGS.with(|s| {
         if let Some(s) = s.borrow_mut().as_mut() {
             for (fl, c) in FIELDS.iter().zip(s.controls.iter_mut()) {
                 let val = model::read(&cfg, fl);
-                unsafe {
-                    if fl.kind == Kind::Bool {
-                        set_check(c.1, val == "1");
-                    } else {
-                        let t = wide(&val);
-                        let _ = SetWindowTextW(c.1, PCWSTR(t.as_ptr()));
-                    }
+                set_value(c.editor, fl, &val);
+                c.orig = val;
+                if !c.toggle.is_invalid() {
+                    let on = !cfg.disabled_hotkeys.contains(&model::hotkey_id(fl));
+                    set_check(c.toggle, on);
+                    c.toggle_orig = on;
                 }
-                c.2 = val;
             }
         }
     });
-    let mut problems = model::global_conflicts(&cfg);
+    SETTINGS.with(|s| {
+        if let Some(s) = s.borrow().as_ref() {
+            apply_visibility(s);
+        }
+    });
+    let mut problems = model::global_conflicts(&cfg.effective());
     problems.extend(FAILED.lock().unwrap().iter().map(|h| format!("{h} занят другой программой")));
     set_status(&problems.join("
 "));
@@ -108,6 +135,14 @@ fn hide(hwnd: HWND) {
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
+}
+
+fn show_lock_hint() {
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    crate::chip::show(crate::chip::Content::Notice(model::WIN_V_LOCK_HINT.into()), (pt.x, pt.y));
 }
 
 unsafe fn create() {
@@ -194,19 +229,39 @@ unsafe fn create() {
             *r += 1;
             let val = model::read(&cfg, fl);
             let id = ID_FIELD + i as i32;
-            let (label, editor) = if fl.kind == Kind::Bool {
-                let cb = child(w!("BUTTON"), fl.label, WINDOW_STYLE((BS_OWNERDRAW | WS_TABSTOP.0 as i32) as u32), WINDOW_EX_STYLE::default(), x0, y + (row - px(28.0)) / 2, label_w + edit_w, px(28.0), id);
-                set_check(cb, val == "1");
-                (HWND::default(), cb)
-            } else {
-                // One line with an ellipsis rather than a second line that the next row would cover.
-                let l = child(w!("STATIC"), fl.label, WINDOW_STYLE(0x000C /* SS_LEFTNOWORDWRAP */ | 0x4000 /* SS_ENDELLIPSIS */), WINDOW_EX_STYLE::default(), x0, y + (row - px(20.0)) / 2, label_w - m, px(20.0), 0);
-                // Borderless edit; the rounded frame around it is painted by the window.
-                let eh = px(20.0);
-                let e = child(w!("EDIT"), &val, WINDOW_STYLE((ES_AUTOHSCROLL | WS_TABSTOP.0 as i32) as u32), WINDOW_EX_STYLE::default(), x0 + label_w + px(10.0), y + (row - eh) / 2, edit_w - px(20.0), eh, id);
-                (l, e)
+            let owner_btn = WINDOW_STYLE((BS_OWNERDRAW | WS_TABSTOP.0 as i32) as u32);
+            // One line with an ellipsis rather than a second line that the next row would cover.
+            let text_label = || child(w!("STATIC"), fl.label, WINDOW_STYLE(0x000C /* SS_LEFTNOWORDWRAP */ | 0x4000 /* SS_ENDELLIPSIS */), WINDOW_EX_STYLE::default(), x0, y + (row - px(20.0)) / 2, label_w - m, px(20.0), 0);
+            let fx = x0 + label_w; // left edge of the value column
+            let mut toggle = HWND::default();
+            let (label, editor) = match fl.kind {
+                Kind::Bool => {
+                    let cb = child(w!("BUTTON"), fl.label, owner_btn, WINDOW_EX_STYLE::default(), x0, y + (row - px(28.0)) / 2, label_w + edit_w, px(28.0), id);
+                    (HWND::default(), cb)
+                }
+                Kind::Enum(_) => {
+                    // Drop-down: a button the size of a field frame; a click opens the list.
+                    let l = text_label();
+                    let bh = px(30.0);
+                    (l, child(w!("BUTTON"), "", owner_btn, WINDOW_EX_STYLE::default(), fx, y + (row - bh) / 2, edit_w, bh, id))
+                }
+                kind => {
+                    let l = text_label();
+                    // Hotkeys leave room on the right for their on/off switch.
+                    let (sw, sh) = (px(40.0), px(24.0));
+                    let room = if kind.is_hotkey() { sw + px(12.0) } else { 0 };
+                    // Borderless edit; the rounded frame around it is painted by the window.
+                    let eh = px(20.0);
+                    let e = child(w!("EDIT"), &val, WINDOW_STYLE((ES_AUTOHSCROLL | WS_TABSTOP.0 as i32) as u32), WINDOW_EX_STYLE::default(), fx + px(10.0), y + (row - eh) / 2, edit_w - px(20.0) - room, eh, id);
+                    if kind.is_hotkey() {
+                        toggle = child(w!("BUTTON"), "", owner_btn, WINDOW_EX_STYLE::default(), fx + edit_w - sw, y + (row - sh) / 2, sw, sh, ID_TOGGLE + i as i32);
+                        set_check(toggle, true);
+                    }
+                    (l, e)
+                }
             };
-            controls.push((label, editor, val));
+            set_value(editor, fl, &val);
+            controls.push(Ctl { label, editor, orig: val, toggle, toggle_orig: true });
         }
         let by = rc.bottom - px(52.0);
         let (bw, bh, gap, rm) = (px(140.0), px(36.0), px(10.0), px(28.0));
@@ -240,27 +295,49 @@ fn set_status(text: &str) {
 }
 
 fn show_page(page: usize) {
-    let name = PAGES[page.min(PAGES.len() - 1)];
+    let page = page.min(PAGES.len() - 1);
+    PAGE.store(page, std::sync::atomic::Ordering::Relaxed);
     SETTINGS.with(|s| {
         if let Some(s) = s.borrow().as_ref() {
-            let t = wide(name);
+            let t = wide(PAGES[page]);
             unsafe {
                 let _ = SetWindowTextW(s.title, PCWSTR(t.as_ptr()));
             }
-            for (fl, (label, editor, _)) in FIELDS.iter().zip(&s.controls) {
-                let cmd = if fl.page == name { SW_SHOW } else { SW_HIDE };
-                unsafe {
-                    if !label.is_invalid() {
-                        let _ = ShowWindow(*label, cmd);
-                    }
-                    let _ = ShowWindow(*editor, cmd);
-                }
-            }
-            unsafe {
-                let _ = InvalidateRect(Some(s.hwnd), None, true);
-            }
+            apply_visibility(s);
         }
     });
+}
+
+/// "Replace Win+V" is switched on in the window right now (saved or not).
+fn win_v_on(s: &Settings) -> bool {
+    FIELDS.iter().zip(&s.controls).any(|(fl, c)| fl.section == "text_history" && fl.key == "replace_win_v" && get_check(c.editor))
+}
+
+/// Shows the controls of the current page. A locked field keeps its label, but its
+/// editor and switch are hidden: the window paints a dimmed copy with an info icon.
+fn apply_visibility(s: &Settings) {
+    let name = PAGES[PAGE.load(std::sync::atomic::Ordering::Relaxed)];
+    let win_v = win_v_on(s);
+    let mut locked_label = 0;
+    for (fl, c) in FIELDS.iter().zip(&s.controls) {
+        let on_page = fl.page == name;
+        let locked = win_v && model::is_win_v_locked(fl);
+        if locked {
+            locked_label = c.label.0 as isize;
+        }
+        let show = |h: HWND, on: bool| unsafe {
+            if !h.is_invalid() {
+                let _ = ShowWindow(h, if on { SW_SHOW } else { SW_HIDE });
+            }
+        };
+        show(c.label, on_page);
+        show(c.editor, on_page && !locked);
+        show(c.toggle, on_page && !locked);
+    }
+    LOCKED_LABEL.store(locked_label, std::sync::atomic::Ordering::Relaxed);
+    unsafe {
+        let _ = InvalidateRect(Some(s.hwnd), None, true);
+    }
 }
 
 fn editor_text(h: HWND) -> String {
@@ -272,20 +349,83 @@ fn editor_text(h: HWND) -> String {
     }
 }
 
+/// Puts a config value into a field's editor.
+fn set_value(h: HWND, fl: &model::Field, val: &str) {
+    unsafe {
+        match fl.kind {
+            Kind::Bool => set_check(h, val == "1"),
+            Kind::Enum(opts) => {
+                // The button shows the option's label; a value that is not in the list
+                // (hand-edited config) is shown as it is and kept unless changed.
+                let idx = model::enum_index(opts, val);
+                SetWindowLongPtrW(h, GWLP_USERDATA, idx.map_or(-1, |i| i as isize));
+                let t = wide(idx.map_or(val, |i| opts[i].1));
+                let _ = SetWindowTextW(h, PCWSTR(t.as_ptr()));
+                let _ = InvalidateRect(Some(h), None, false);
+            }
+            _ => {
+                let t = wide(val);
+                let _ = SetWindowTextW(h, PCWSTR(t.as_ptr()));
+            }
+        }
+    }
+}
+
+/// The editor's value in config form (`orig` for an untouched unknown enum value).
+fn get_value(h: HWND, fl: &model::Field, orig: &str) -> String {
+    match fl.kind {
+        Kind::Bool => if get_check(h) { "1" } else { "0" }.to_string(),
+        Kind::Enum(opts) => {
+            let i = unsafe { GetWindowLongPtrW(h, GWLP_USERDATA) };
+            opts.get(i as usize).filter(|_| i >= 0).map_or_else(|| orig.to_string(), |o| o.0.to_string())
+        }
+        _ => editor_text(h),
+    }
+}
+
+/// Opens the list of an enum field under its button and applies the choice.
+unsafe fn pick_enum(parent: HWND, ctl: HWND, opts: &[(&str, &str)]) {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let cur = GetWindowLongPtrW(ctl, GWLP_USERDATA);
+        for (i, o) in opts.iter().enumerate() {
+            let t = wide(o.1);
+            let flags = if i as isize == cur { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(menu, flags, i + 1, PCWSTR(t.as_ptr()));
+        }
+        let mut r = RECT::default();
+        let _ = GetWindowRect(ctl, &mut r);
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, r.left, r.bottom + 2, None, parent, None).0;
+        let _ = DestroyMenu(menu);
+        if cmd > 0 {
+            let i = cmd as usize - 1;
+            SetWindowLongPtrW(ctl, GWLP_USERDATA, i as isize);
+            let t = wide(opts[i].1);
+            let _ = SetWindowTextW(ctl, PCWSTR(t.as_ptr()));
+            let _ = InvalidateRect(Some(ctl), None, false);
+        }
+    }
+}
+
 fn save() {
-    let Some((updates, errors)) = SETTINGS.with(|s| {
+    let Some((updates, errors, disabled, toggled)) = SETTINGS.with(|s| {
         let s = s.borrow();
         let s = s.as_ref()?;
         let mut updates = Vec::new();
         let mut errors = Vec::new();
-        for (fl, (_, editor, original)) in FIELDS.iter().zip(&s.controls) {
-            let text = if fl.kind == Kind::Bool {
-                let on = get_check(*editor);
-                if on { "1".to_string() } else { "0".to_string() }
-            } else {
-                editor_text(*editor)
-            };
-            if text.trim() == original.trim() {
+        // Switched-off hotkeys, and whether any switch moved.
+        let mut disabled = Vec::new();
+        let mut toggled = false;
+        for (fl, c) in FIELDS.iter().zip(&s.controls) {
+            if !c.toggle.is_invalid() {
+                let on = get_check(c.toggle);
+                toggled |= on != c.toggle_orig;
+                if !on {
+                    disabled.push(model::hotkey_id(fl));
+                }
+            }
+            let text = get_value(c.editor, fl, &c.orig);
+            if text.trim() == c.orig.trim() {
                 continue;
             }
             match model::parse(fl, &text) {
@@ -293,7 +433,7 @@ fn save() {
                 Err(e) => errors.push(e),
             }
         }
-        Some((updates, errors))
+        Some((updates, errors, disabled, toggled))
     }) else {
         return;
     };
@@ -311,6 +451,9 @@ fn save() {
         }
     };
     model::apply(&mut doc, &updates);
+    if toggled {
+        model::apply_disabled(&mut doc, &disabled);
+    }
     let new_text = doc.to_string();
     let cfg = match crate::config::parse(&new_text) {
         Ok(c) => c,
@@ -319,7 +462,8 @@ fn save() {
             return;
         }
     };
-    let conflicts = model::global_conflicts(&cfg);
+    // Switched-off keys cannot clash with anything.
+    let conflicts = model::global_conflicts(&cfg.effective());
     if !conflicts.is_empty() {
         set_status(&format!("Не сохранено — конфликт клавиш:\n{}", conflicts.join("\n")));
         return;
@@ -333,11 +477,14 @@ fn save() {
     SETTINGS.with(|s| {
         if let Some(s) = s.borrow_mut().as_mut() {
             for (fl, c) in FIELDS.iter().zip(s.controls.iter_mut()) {
-                c.2 = model::read(&cfg, fl);
+                c.orig = model::read(&cfg, fl);
+                if !c.toggle.is_invalid() {
+                    c.toggle_orig = get_check(c.toggle);
+                }
             }
         }
     });
-    set_status(if updates.is_empty() { "Нет изменений" } else { "Сохранено, применяется сразу" });
+    set_status(if updates.is_empty() && !toggled { "Нет изменений" } else { "Сохранено, применяется сразу" });
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -354,17 +501,65 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     ID_SAVE => save(),
                     ID_OPEN => crate::shell_open(&crate::config::config_path()),
                     ID_CLOSE | 2 /* IDCANCEL: Esc */ => hide(hwnd),
+                    id if id >= ID_TOGGLE => {
+                        if code == BN_CLICKED {
+                            let ctl = HWND(lp.0 as _);
+                            set_check(ctl, !get_check(ctl));
+                        }
+                    }
                     id if id >= ID_FIELD => {
                         let ctl = HWND(lp.0 as _);
-                        let is_switch = FIELDS.get((id - ID_FIELD) as usize).is_some_and(|f| f.kind == Kind::Bool);
-                        if is_switch && code == BN_CLICKED {
-                            set_check(ctl, !get_check(ctl));
-                        } else if code == EN_SETFOCUS || code == EN_KILLFOCUS {
-                            // Focus ring on the field frame.
-                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        let fl = FIELDS.get((id - ID_FIELD) as usize);
+                        match fl.map(|f| f.kind) {
+                            Some(Kind::Bool) if code == BN_CLICKED => {
+                                set_check(ctl, !get_check(ctl));
+                                // "Replace Win+V" locks the picker key at once, before saving.
+                                if fl.is_some_and(|f| f.key == "replace_win_v") {
+                                    SETTINGS.with(|s| {
+                                        if let Ok(s) = s.try_borrow() {
+                                            if let Some(s) = s.as_ref() {
+                                                apply_visibility(s);
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                            Some(Kind::Enum(opts)) if code == BN_CLICKED => pick_enum(hwnd, ctl, opts),
+                            Some(Kind::Bool | Kind::Enum(_)) => {}
+                            _ if code == EN_SETFOCUS || code == EN_KILLFOCUS => {
+                                // Focus ring on the field frame.
+                                let _ = InvalidateRect(Some(hwnd), None, false);
+                            }
+                            _ => {}
                         }
                     }
                     _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                // Hovering the info icon of a locked field explains the lock in a chip.
+                let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
+                let inside = INFO_RECT.lock().unwrap().is_some_and(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom);
+                if inside && !INFO_HOVER.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    show_lock_hint();
+                    // The chip hides itself after a moment: keep it up while the cursor stays.
+                    SetTimer(Some(hwnd), TIMER_INFO, 700, None);
+                } else if !inside {
+                    INFO_HOVER.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TIMER_INFO => {
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let _ = ScreenToClient(hwnd, &mut pt);
+                let inside = IsWindowVisible(hwnd).as_bool() && INFO_RECT.lock().unwrap().is_some_and(|r| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom);
+                if inside {
+                    show_lock_hint();
+                } else {
+                    let _ = KillTimer(Some(hwnd), TIMER_INFO);
+                    INFO_HOVER.store(false, std::sync::atomic::Ordering::Relaxed);
                 }
                 LRESULT(0)
             }
@@ -375,6 +570,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     theme::TEXT
                 } else if ctl == STATUS.load(std::sync::atomic::Ordering::Relaxed) {
                     STATUS_COLOR.load(std::sync::atomic::Ordering::Relaxed)
+                } else if ctl == LOCKED_LABEL.load(std::sync::atomic::Ordering::Relaxed) {
+                    theme::LOCKED
                 } else {
                     theme::LABEL
                 };
@@ -435,6 +632,8 @@ mod theme {
     pub const LABEL: u32 = 0xC9C9CF;
     pub const MUTED: u32 = 0x8E8E93;
     pub const ACCENT: u32 = 0x2F8CFF;
+    /// Text of a locked field: what `LABEL`/`TEXT` look like at about half opacity.
+    pub const LOCKED: u32 = 0x6E6E74;
     pub const OK: u32 = 0x4CD964;
     pub const WARN: u32 = 0xFFB340;
 }
@@ -561,41 +760,75 @@ fn paint_window(hwnd: HWND) {
         let s = scale();
         let side = SIDE_W.load(std::sync::atomic::Ordering::Relaxed);
         let focus = GetFocus();
-        // Visible text fields: their frames are drawn around the borderless EDIT controls.
-        let fields: Vec<(RECT, bool)> = SETTINGS.with(|st| {
+        // Text fields of the page: their frames are drawn around the borderless EDIT
+        // controls. A locked field (hidden editor) is painted whole: dimmed frame and
+        // text, and an info icon where its switch was.
+        struct Frame {
+            r: RECT,
+            focused: bool,
+            /// Locked: the text to paint and where the switch was.
+            locked: Option<(String, RECT)>,
+        }
+        let client = |h: HWND| {
+            let mut r = RECT::default();
+            let _ = GetWindowRect(h, &mut r);
+            let mut pts = [POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.bottom }];
+            MapWindowPoints(None, Some(hwnd), &mut pts);
+            RECT { left: pts[0].x, top: pts[0].y, right: pts[1].x, bottom: pts[1].y }
+        };
+        let page = PAGES[PAGE.load(std::sync::atomic::Ordering::Relaxed)];
+        let fields: Vec<Frame> = SETTINGS.with(|st| {
             st.try_borrow()
                 .ok()
                 .and_then(|st| {
                     st.as_ref().map(|st| {
+                        let win_v = win_v_on(st);
                         st.controls
                             .iter()
                             .zip(FIELDS.iter())
-                            .filter(|(c, fl)| fl.kind != Kind::Bool && IsWindowVisible(c.1).as_bool())
-                            .map(|(c, _)| {
-                                let mut r = RECT::default();
-                                let _ = GetWindowRect(c.1, &mut r);
-                                let mut pts = [POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.bottom }];
-                                MapWindowPoints(None, Some(hwnd), &mut pts);
-                                (RECT { left: pts[0].x, top: pts[0].y, right: pts[1].x, bottom: pts[1].y }, c.1 == focus)
+                            .filter(|(_, fl)| fl.page == page && !matches!(fl.kind, Kind::Bool | Kind::Enum(_)))
+                            .map(|(c, fl)| {
+                                let locked = (win_v && model::is_win_v_locked(fl)).then(|| (editor_text(c.editor), client(c.toggle)));
+                                Frame { r: client(c.editor), focused: c.editor == focus, locked }
                             })
                             .collect()
                     })
                 })
                 .unwrap_or_default()
         });
-        paint(dc, &rc, |rt, _| {
+        let mut info: Option<RECT> = None;
+        paint(dc, &rc, |rt, dw| {
+            use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
             if let Ok(b) = rt.CreateSolidColorBrush(&crate::annot::rgba(theme::BG, 1.0), None) {
                 rt.FillRectangle(&d2_rect(&rc), &b);
             }
             if let Ok(b) = rt.CreateSolidColorBrush(&crate::annot::rgba(theme::SIDE, 1.0), None) {
                 rt.FillRectangle(&d2_rect(&RECT { left: 0, top: 0, right: side, bottom: rc.bottom }), &b);
             }
-            for (r, focused) in &fields {
+            for fr in &fields {
+                let r = &fr.r;
                 let (px, py) = (10.0 * s, ((30.0 * s - (r.bottom - r.top) as f32) / 2.0).max(3.0 * s));
-                let f = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: r.left as f32 - px, top: r.top as f32 - py, right: r.right as f32 + px, bottom: r.bottom as f32 + py };
-                round_rect(rt, f, 7.0 * s, Some((theme::FIELD, 1.0)), Some((if *focused { theme::ACCENT } else { theme::BORDER }, if *focused { 1.6 * s } else { 1.0 })));
+                let f = D2D_RECT_F { left: r.left as f32 - px, top: r.top as f32 - py, right: r.right as f32 + px, bottom: r.bottom as f32 + py };
+                match &fr.locked {
+                    None => round_rect(rt, f, 7.0 * s, Some((theme::FIELD, 1.0)), Some((if fr.focused { theme::ACCENT } else { theme::BORDER }, if fr.focused { 1.6 * s } else { 1.0 }))),
+                    Some((value, sw)) => {
+                        round_rect(rt, f, 7.0 * s, Some((theme::FIELD, 0.45)), None);
+                        text(rt, dw, value, d2_rect(r), 15.0 * s, theme::LOCKED, false, false);
+                        // Info icon: a ring with an "i", centred where the switch was.
+                        let (cx, cy) = ((sw.left + sw.right) as f32 / 2.0, (sw.top + sw.bottom) as f32 / 2.0);
+                        let rad = 9.0 * s;
+                        if let Ok(b) = rt.CreateSolidColorBrush(&crate::annot::rgba(theme::MUTED, 1.0), None) {
+                            let e = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE { point: windows_numerics::Vector2::new(cx, cy), radiusX: rad, radiusY: rad };
+                            rt.DrawEllipse(&e, &b, 1.4 * s, None);
+                        }
+                        text(rt, dw, "i", D2D_RECT_F { left: cx - rad, top: cy - rad, right: cx + rad, bottom: cy + rad }, 13.0 * s, theme::MUTED, true, true);
+                        let hit = (rad + 4.0 * s) as i32;
+                        info = Some(RECT { left: cx as i32 - hit, top: cy as i32 - hit, right: cx as i32 + hit, bottom: cy as i32 + hit });
+                    }
+                }
             }
         });
+        *INFO_RECT.lock().unwrap() = info;
         let _ = EndPaint(hwnd, &ps);
     }
 }
@@ -632,6 +865,30 @@ fn draw_item(di: &DRAWITEMSTRUCT) {
                 _ => "Закрыть",
             };
             text(rt, dw, label, r, 14.0 * s, fg, id == ID_SAVE, true);
+        } else if id >= ID_TOGGLE {
+            // On/off switch of a hotkey field: the switch alone.
+            if let Ok(b) = unsafe { rt.CreateSolidColorBrush(&crate::annot::rgba(theme::BG, 1.0), None) } {
+                unsafe { rt.FillRectangle(&r, &b) };
+            }
+            let on = unsafe { GetWindowLongPtrW(di.hwndItem, GWLP_USERDATA) } != 0;
+            draw_switch(rt, r.left, (r.top + r.bottom) / 2.0, on, s);
+        } else if let Some(Kind::Enum(_)) = FIELDS.get((id - ID_FIELD) as usize).map(|f| f.kind) {
+            // Drop-down: a field frame with the chosen option and a chevron.
+            use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+            if let Ok(b) = unsafe { rt.CreateSolidColorBrush(&crate::annot::rgba(theme::BG, 1.0), None) } {
+                unsafe { rt.FillRectangle(&r, &b) };
+            }
+            let focused = di.itemState.0 & windows::Win32::UI::Controls::ODS_FOCUS.0 != 0;
+            round_rect(rt, r, 7.0 * s, Some((theme::FIELD, if selected { 0.75 } else { 1.0 })), Some((if focused { theme::ACCENT } else { theme::BORDER }, if focused { 1.6 * s } else { 1.0 })));
+            text(rt, dw, &editor_text(di.hwndItem), D2D_RECT_F { left: r.left + 10.0 * s, right: r.right - 28.0 * s, ..r }, 15.0 * s, theme::TEXT, false, false);
+            if let Ok(b) = unsafe { rt.CreateSolidColorBrush(&crate::annot::rgba(theme::MUTED, 1.0), None) } {
+                let (cx, cy) = (r.right - 16.0 * s, (r.top + r.bottom) / 2.0);
+                let v = |x: f32, y: f32| windows_numerics::Vector2::new(cx + x * s, cy + y * s);
+                unsafe {
+                    rt.DrawLine(v(-4.0, -2.0), v(0.0, 2.0), &b, 1.5 * s, None);
+                    rt.DrawLine(v(0.0, 2.0), v(4.0, -2.0), &b, 1.5 * s, None);
+                }
+            }
         } else if id >= ID_FIELD {
             // Switch row: label on the left, switch at the start of the value column.
             if let Ok(b) = unsafe { rt.CreateSolidColorBrush(&crate::annot::rgba(theme::BG, 1.0), None) } {
@@ -641,19 +898,24 @@ fn draw_item(di: &DRAWITEMSTRUCT) {
             let label = FIELDS.get((id - ID_FIELD) as usize).map(|f| f.label).unwrap_or("");
             let value_x = r.left + VALUE_X.load(std::sync::atomic::Ordering::Relaxed) as f32;
             text(rt, dw, label, windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { right: value_x - 12.0 * s, ..r }, 15.0 * s, theme::LABEL, false, false);
-            let (sw, sh) = (40.0 * s, 22.0 * s);
-            let cy = (r.top + r.bottom) / 2.0;
-            let track = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: value_x, top: cy - sh / 2.0, right: value_x + sw, bottom: cy + sh / 2.0 };
-            round_rect(rt, track, sh / 2.0, Some((if on { theme::ACCENT } else { theme::BORDER }, 1.0)), None);
-            let k = sh / 2.0 - 3.0 * s;
-            let kx = if on { track.right - sh / 2.0 } else { track.left + sh / 2.0 };
-            if let Ok(b) = unsafe { rt.CreateSolidColorBrush(&crate::annot::rgba(if on { 0xFFFFFF } else { 0xC8C8CC }, 1.0), None) } {
-                let e = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE { point: windows_numerics::Vector2::new(kx, cy), radiusX: k, radiusY: k };
-                unsafe { rt.FillEllipse(&e, &b) };
-            }
-            text(rt, dw, if on { "Вкл" } else { "Выкл" }, windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: track.right + 10.0 * s, ..r }, 13.0 * s, theme::MUTED, false, false);
+            let right = draw_switch(rt, value_x, (r.top + r.bottom) / 2.0, on, s);
+            text(rt, dw, if on { "Вкл" } else { "Выкл" }, windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: right + 10.0 * s, ..r }, 13.0 * s, theme::MUTED, false, false);
         }
     });
+}
+
+/// A 40 × 22 switch with its left edge at `x`, centred on `cy`; returns its right edge.
+fn draw_switch(rt: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget, x: f32, cy: f32, on: bool, s: f32) -> f32 {
+    let (sw, sh) = (40.0 * s, 22.0 * s);
+    let track = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: x, top: cy - sh / 2.0, right: x + sw, bottom: cy + sh / 2.0 };
+    round_rect(rt, track, sh / 2.0, Some((if on { theme::ACCENT } else { theme::BORDER }, 1.0)), None);
+    let k = sh / 2.0 - 3.0 * s;
+    let kx = if on { track.right - sh / 2.0 } else { track.left + sh / 2.0 };
+    if let Ok(b) = unsafe { rt.CreateSolidColorBrush(&crate::annot::rgba(if on { 0xFFFFFF } else { 0xC8C8CC }, 1.0), None) } {
+        let e = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE { point: windows_numerics::Vector2::new(kx, cy), radiusX: k, radiusY: k };
+        unsafe { rt.FillEllipse(&e, &b) };
+    }
+    track.right
 }
 
 /// x of the value column inside a switch row (row starts at the label column).
