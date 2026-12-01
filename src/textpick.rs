@@ -1,7 +1,10 @@
-//! M13: compact text-history picker near the cursor (like Win+V), with a small form for
+//! M13: compact clipboard-history picker near the cursor (like Win+V): copied text and
+//! images (copied ones and captures, from the shelf's history), with a small form for
 //! templates. Pre-created hidden window, Direct2D drawing, no animations.
 
+use crate::history;
 use crate::texthist::{self, Entry};
+use std::collections::HashMap;
 use std::cell::RefCell;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -16,6 +19,84 @@ use windows::core::*;
 
 const CLASS: PCWSTR = w!("Shelf.TextPick");
 const ROWS: usize = 8;
+/// Row heights in 96-dpi pixels: an image row is two text rows tall.
+const ROW_H: f32 = 42.0;
+const IMG_ROW_H: f32 = 84.0;
+
+/// One row of the list.
+#[derive(Debug, Clone, PartialEq)]
+enum Item {
+    Text(Entry),
+    /// A file of the shelf's history: a PNG, or a recording (MP4 / GIF).
+    Image(history::Entry),
+}
+
+impl Item {
+    fn pinned(&self) -> bool {
+        match self {
+            Item::Text(e) => e.pinned,
+            Item::Image(e) => e.pinned,
+        }
+    }
+
+    fn time(&self) -> u64 {
+        match self {
+            Item::Text(e) => e.time,
+            Item::Image(e) => e.created,
+        }
+    }
+
+    fn height(&self) -> f32 {
+        match self {
+            Item::Text(_) => ROW_H,
+            Item::Image(_) => IMG_ROW_H,
+        }
+    }
+}
+
+fn image_kind(file: &str) -> &'static str {
+    if file.ends_with(".mp4") {
+        "Видео"
+    } else if file.ends_with(".gif") {
+        "GIF"
+    } else {
+        "Картинка"
+    }
+}
+
+fn source_label(source: &str) -> &str {
+    match source {
+        "clipboard" => "скопировано",
+        "capture" => "снимок",
+        "board" => "доска",
+        "" => "—",
+        s => s,
+    }
+}
+
+/// Images have no text to search in: they match their kind and origin
+/// ("картинка", "видео", "снимок", "скопировано"…).
+fn image_matches(e: &history::Entry, query: &str) -> bool {
+    let hay = format!("{} {} {} image", image_kind(&e.file), source_label(&e.source), e.source).to_lowercase();
+    query.split_whitespace().all(|w| hay.contains(&w.to_lowercase()))
+}
+
+/// Text (already filtered by `query`) and images in one list: pinned first, then newest.
+fn merge(texts: Vec<Entry>, images: Vec<history::Entry>, query: &str) -> Vec<Item> {
+    let mut v: Vec<Item> = texts.into_iter().map(Item::Text).collect();
+    v.extend(images.into_iter().filter(|e| image_matches(e, query)).map(Item::Image));
+    v.sort_by(|a, b| b.pinned().cmp(&a.pinned()).then(b.time().cmp(&a.time())));
+    v
+}
+
+/// First row to show so that row `sel` fits into `avail` pixels of list height.
+fn scroll_top(heights: &[f32], top: usize, sel: usize, avail: f32) -> usize {
+    let mut top = top.min(sel);
+    while top < sel && heights[top..=sel].iter().sum::<f32>() > avail {
+        top += 1;
+    }
+    top
+}
 
 enum Mode {
     List,
@@ -33,7 +114,9 @@ struct Picker {
     /// Window that was active before the picker opened: Enter pastes into it.
     prev: HWND,
     query: String,
-    items: Vec<Entry>,
+    items: Vec<Item>,
+    /// Thumbnails of image rows, by history file name (GPU bitmaps of `rt`).
+    thumbs: HashMap<String, Option<ID2D1Bitmap>>,
     sel: usize,
     top: usize,
     mode: Mode,
@@ -71,6 +154,7 @@ pub fn init() {
             prev: HWND::default(),
             query: String::new(),
             items: Vec::new(),
+            thumbs: HashMap::new(),
             sel: 0,
             top: 0,
             mode: Mode::List,
@@ -147,15 +231,39 @@ impl Picker {
 
     fn hide(&mut self) {
         self.visible = false;
+        // Free GPU bitmaps; thumbnails reload quickly from disk.
+        self.thumbs.clear();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
     }
 
     fn refresh(&mut self) {
-        self.items = texthist::view(&self.query);
+        self.items = merge(texthist::view(&self.query), history::list(), &self.query);
         self.sel = self.sel.min(self.items.len().saturating_sub(1));
-        self.top = self.top.min(self.sel);
+        self.keep_sel_visible();
+    }
+
+    /// Height of the list area in window pixels.
+    fn list_height(&self) -> f32 {
+        ROWS as f32 * ROW_H * self.scale
+    }
+
+    fn keep_sel_visible(&mut self) {
+        let heights: Vec<f32> = self.items.iter().map(|i| i.height() * self.scale).collect();
+        self.top = scroll_top(&heights, self.top, self.sel, self.list_height());
+    }
+
+    fn thumb(&mut self, rt: &ID2D1HwndRenderTarget, file: &str) -> Option<ID2D1Bitmap> {
+        if let Some(b) = self.thumbs.get(file) {
+            return b.clone();
+        }
+        let bmp = history::load_thumb(file).and_then(|img| unsafe {
+            let props = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE }, dpiX: 96.0, dpiY: 96.0 };
+            rt.CreateBitmap(D2D_SIZE_U { width: img.w, height: img.h }, Some(img.bgra.as_ptr() as _), img.w * 4, &props).ok()
+        });
+        self.thumbs.insert(file.to_string(), bmp.clone());
+        bmp
     }
 
     fn move_sel(&mut self, d: i32) {
@@ -163,17 +271,17 @@ impl Picker {
             return;
         }
         self.sel = (self.sel as i32 + d).clamp(0, self.items.len() as i32 - 1) as usize;
-        if self.sel < self.top {
-            self.top = self.sel;
-        } else if self.sel >= self.top + ROWS {
-            self.top = self.sel + 1 - ROWS;
-        }
+        self.keep_sel_visible();
         self.render();
     }
 
     /// Enter on an entry: templates go to the form, plain text is delivered.
     fn choose(&mut self, paste: bool) {
-        let Some(e) = self.items.get(self.sel).cloned() else { return };
+        let e = match self.items.get(self.sel).cloned() {
+            Some(Item::Text(e)) => e,
+            Some(Item::Image(e)) => return self.deliver_image(&e.file, paste),
+            None => return,
+        };
         let fields = texthist::template_fields(&e.text);
         if e.pinned && !fields.is_empty() {
             self.mode = Mode::Form { template: e.text, fields: fields.into_iter().map(|f| (f, String::new())).collect(), cur: 0 };
@@ -188,6 +296,30 @@ impl Picker {
         self.hide();
         texthist::touch(&text);
         crate::clipboard::set_text(crate::main_hwnd(), &text);
+        self.paste_into(prev, paste);
+    }
+
+    /// Images go to the clipboard as an image, recordings as a file (a chat attaches it).
+    fn deliver_image(&mut self, file: &str, paste: bool) {
+        let prev = self.prev;
+        self.hide();
+        let path = history::path_of(file);
+        let ok = if file.ends_with(".png") {
+            match std::fs::read(&path).ok().and_then(|b| crate::imageio::decode_png(&b)) {
+                Some(img) => crate::clipboard::set_image(crate::main_hwnd(), std::sync::Arc::new(img)),
+                None => false,
+            }
+        } else {
+            crate::clipboard::set_files(crate::main_hwnd(), &[path])
+        };
+        if !ok {
+            log::warn!("picker: could not copy {file}");
+            return;
+        }
+        self.paste_into(prev, paste);
+    }
+
+    fn paste_into(&self, prev: HWND, paste: bool) {
         if paste && !prev.is_invalid() {
             unsafe {
                 crate::overlay::force_foreground(prev);
@@ -253,18 +385,26 @@ impl Picker {
             VK_NEXT => self.move_sel(ROWS as i32),
             VK_RETURN => self.choose(!shift),
             VK_P if ctrl => {
-                if let Some(e) = self.items.get(self.sel) {
-                    texthist::set_pinned(&e.text, !e.pinned);
-                    self.refresh();
-                    self.render();
+                match self.items.get(self.sel) {
+                    Some(Item::Text(e)) => texthist::set_pinned(&e.text, !e.pinned),
+                    Some(Item::Image(e)) => history::set_pinned(&[e.file.clone()], !e.pinned),
+                    None => return,
                 }
+                self.refresh();
+                self.render();
             }
             VK_DELETE => {
-                if let Some(e) = self.items.get(self.sel) {
-                    texthist::delete(&e.text);
-                    self.refresh();
-                    self.render();
+                match self.items.get(self.sel) {
+                    Some(Item::Text(e)) => texthist::delete(&e.text),
+                    Some(Item::Image(e)) => {
+                        let file = e.file.clone();
+                        self.thumbs.remove(&file);
+                        history::delete(&[file]);
+                    }
+                    None => return,
                 }
+                self.refresh();
+                self.render();
             }
             _ => {}
         }
@@ -272,12 +412,19 @@ impl Picker {
 
     fn row_at(&self, y: i32) -> Option<usize> {
         let s = self.scale;
-        let top = 44.0 * s;
-        if (y as f32) < top {
-            return None;
+        let mut row_top = 44.0 * s;
+        let bottom = row_top + self.list_height();
+        for (i, it) in self.items.iter().enumerate().skip(self.top) {
+            let row_bottom = row_top + it.height() * s;
+            if row_bottom > bottom + 0.5 {
+                break;
+            }
+            if (y as f32) >= row_top && (y as f32) < row_bottom {
+                return Some(i);
+            }
+            row_top = row_bottom;
         }
-        let i = self.top + ((y as f32 - top) / (42.0 * s)) as usize;
-        (i < self.items.len() && i < self.top + ROWS).then_some(i)
+        None
     }
 
     // ! --- Drawing --- !
@@ -292,6 +439,8 @@ impl Picker {
             };
             let hp = D2D1_HWND_RENDER_TARGET_PROPERTIES { hwnd: self.hwnd, pixelSize: D2D_SIZE_U { width: self.size.0 as u32, height: self.size.1 as u32 }, presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY };
             self.rt = unsafe { self.factory.CreateHwndRenderTarget(&props, &hp).ok() };
+            // Bitmaps belong to the render target that made them.
+            self.thumbs.clear();
         }
         let Some(rt) = self.rt.clone() else { return };
         let s = self.scale;
@@ -328,15 +477,46 @@ impl Picker {
                         rt.DrawLine(windows_numerics::Vector2::new(0.0, 43.0 * s), windows_numerics::Vector2::new(w, 43.0 * s), &b, 1.0, None);
                     }
                     if self.items.is_empty() {
-                        text(if self.query.is_empty() { "История текста пуста" } else { "Ничего не найдено" }, &f13, D2D_RECT_F { left: pad, top: 56.0 * s, right: w, bottom: 80.0 * s }, &dim);
+                        text(if self.query.is_empty() { "История буфера пуста" } else { "Ничего не найдено" }, &f13, D2D_RECT_F { left: pad, top: 56.0 * s, right: w, bottom: 80.0 * s }, &dim);
                     }
-                    for (row, e) in self.items.iter().enumerate().skip(self.top).take(ROWS) {
-                        let y = 44.0 * s + (row - self.top) as f32 * 42.0 * s;
+                    let list_bottom = 44.0 * s + self.list_height();
+                    let mut y = 44.0 * s;
+                    let items = self.items.clone();
+                    for (row, item) in items.iter().enumerate().skip(self.top) {
+                        let rh = item.height() * s;
+                        if y + rh > list_bottom + 0.5 {
+                            break;
+                        }
                         if row == self.sel {
                             if let Some(b) = &sel_bg {
-                                rt.FillRectangle(&D2D_RECT_F { left: 0.0, top: y, right: w, bottom: y + 42.0 * s }, b);
+                                rt.FillRectangle(&D2D_RECT_F { left: 0.0, top: y, right: w, bottom: y + rh }, b);
                             }
                         }
+                        let e = match item {
+                            Item::Text(e) => e,
+                            Item::Image(e) => {
+                                // Thumbnail fitted into a box on the left, details next to it.
+                                let frame = D2D_RECT_F { left: pad, top: y + 6.0 * s, right: pad + 120.0 * s, bottom: y + rh - 6.0 * s };
+                                if let Some(b) = brush(0x2A2A2A, 1.0) {
+                                    rt.FillRectangle(&frame, &b);
+                                }
+                                if let Some(bmp) = self.thumb(&rt, &e.file) {
+                                    let sz = bmp.GetSize();
+                                    let k = ((frame.right - frame.left) / sz.width).min((frame.bottom - frame.top) / sz.height);
+                                    let (tw, th) = (sz.width * k, sz.height * k);
+                                    let (cx, cy) = ((frame.left + frame.right) / 2.0, (frame.top + frame.bottom) / 2.0);
+                                    rt.DrawBitmap(&bmp, Some(&D2D_RECT_F { left: cx - tw / 2.0, top: cy - th / 2.0, right: cx + tw / 2.0, bottom: cy + th / 2.0 }), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                                }
+                                let tx = frame.right + 12.0 * s;
+                                let pin = if e.pinned { "★ " } else { "" };
+                                let dims = if e.w > 0 && e.h > 0 { format!(" {}×{}", e.w, e.h) } else { String::new() };
+                                text(&format!("{pin}{}{dims}", image_kind(&e.file)), &f13, D2D_RECT_F { left: tx, top: y + 20.0 * s, right: w - pad, bottom: y + 40.0 * s }, if e.pinned { &accent } else { &main });
+                                let meta = format!("{} · {} · {}", ago(e.created), source_label(&e.source), crate::shelf::human_size(e.bytes));
+                                text(&meta, &f11, D2D_RECT_F { left: tx, top: y + 41.0 * s, right: w - pad, bottom: y + 58.0 * s }, &dim);
+                                y += rh;
+                                continue;
+                            }
+                        };
                         let first = e.text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
                         let pin = if e.pinned { "★ " } else { "" };
                         let fields = if e.pinned && !texthist::template_fields(&e.text).is_empty() { " · шаблон" } else { "" };
@@ -344,6 +524,7 @@ impl Picker {
                         let lines = e.text.lines().count();
                         let meta = format!("{} · {} · {} симв.{}{fields}", ago(e.time), if e.source.is_empty() { "—" } else { &e.source }, e.text.chars().count(), if lines > 1 { format!(" · {lines} стр.") } else { String::new() });
                         text(&meta, &f11, D2D_RECT_F { left: pad, top: y + 23.0 * s, right: w - pad, bottom: y + 40.0 * s }, &dim);
+                        y += rh;
                     }
                     if let (Some(f), Some(d)) = (&f11, &dim) {
                         crate::ui::hint(&rt, &self.dw, f, "Enter — вставить · Shift+Enter — в буфер · Ctrl+P — закрепить · Del — удалить", D2D_RECT_F { left: pad, top: h - 22.0 * s, right: w, bottom: h }, d);
@@ -426,5 +607,51 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_DPICHANGED => LRESULT(0),
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(t: &str, time: u64, pinned: bool) -> Entry {
+        Entry { text: t.into(), time, source: String::new(), pinned }
+    }
+
+    fn image(file: &str, created: u64, pinned: bool, source: &str) -> history::Entry {
+        history::Entry { file: file.into(), created, pinned, source: source.into(), bytes: 1, w: 10, h: 10 }
+    }
+
+    #[test]
+    fn text_and_images_share_one_list() {
+        let texts = vec![text("old pinned", 1, true), text("new", 50, false)];
+        let images = vec![image("a.png", 60, false, "clipboard"), image("b.mp4", 40, false, "record"), image("c.png", 2, true, "capture")];
+        let v = merge(texts.clone(), images.clone(), "");
+        let names: Vec<String> = v
+            .iter()
+            .map(|i| match i {
+                Item::Text(e) => e.text.clone(),
+                Item::Image(e) => e.file.clone(),
+            })
+            .collect();
+        // Pinned first (newest of them first), then everything by time.
+        assert_eq!(names, ["c.png", "old pinned", "a.png", "new", "b.mp4"]);
+        // A search keeps the given (already filtered) text and images of a matching kind.
+        let only = |q: &str| merge(Vec::new(), images.clone(), q).len();
+        assert_eq!((only("картинка"), only("видео"), only("снимок"), only("скопировано"), only("invoice")), (2, 1, 1, 1, 0));
+    }
+
+    #[test]
+    fn scrolling_keeps_the_selection_in_view() {
+        // Text, image, text, text, image, text; room for 126 px = three text rows.
+        let h = [42.0, 84.0, 42.0, 42.0, 84.0, 42.0];
+        assert_eq!(scroll_top(&h, 0, 0, 126.0), 0);
+        assert_eq!(scroll_top(&h, 0, 1, 126.0), 0);
+        assert_eq!(scroll_top(&h, 0, 2, 126.0), 1);
+        assert_eq!(scroll_top(&h, 1, 4, 126.0), 3);
+        // Moving up shows the selected row first.
+        assert_eq!(scroll_top(&h, 3, 1, 126.0), 1);
+        // A row taller than the list still becomes the top one.
+        assert_eq!(scroll_top(&h, 0, 4, 60.0), 4);
     }
 }

@@ -33,6 +33,7 @@ mod texthist;
 mod textpick;
 mod transcode;
 mod ui;
+mod update;
 mod lasso;
 mod gifout;
 
@@ -64,6 +65,7 @@ const MENU_HISTORY: usize = 2;
 const MENU_EXIT: usize = 3;
 const MENU_DICT_HELP: usize = 4;
 const MENU_CONFIG: usize = 5;
+const MENU_RESTART: usize = 6;
 
 // Hotkey ids
 pub const HK_SHELF: i32 = 2;
@@ -155,6 +157,7 @@ fn main() {
         hook::set_ink_msg(WM_APP_INK);
         apply_config(&cfg, None);
         spawn_config_watcher(hwnd);
+        update::start_background();
         trim_working_set();
 
         let mut msg = MSG::default();
@@ -255,6 +258,10 @@ fn show_tray_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_STRING, MENU_HISTORY, w!("Открыть папку истории"));
         if !dictation::model_present() {
             let _ = AppendMenuW(menu, MF_STRING, MENU_DICT_HELP, w!("Диктовка: где взять модель…"));
+        }
+        if let Some(v) = update::ready() {
+            let t = wide(&format!("Перезапустить: обновление до {v}"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_RESTART, PCWSTR(t.as_ptr()));
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, w!("Выход"));
@@ -511,6 +518,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         shell_open(&dir);
                     }
                     MENU_DICT_HELP => show_model_help(hwnd),
+                    MENU_RESTART => update::restart(),
                     MENU_EXIT => {
                         let _ = DestroyWindow(hwnd);
                     }
@@ -725,7 +733,7 @@ pub fn run_on_main(f: impl FnOnce() + Send + 'static) {
 }
 
 /// A small, silent tray balloon. Used only for things the user asked for that failed
-/// or produced nothing (never after a normal capture).
+/// or produced nothing (never after a normal capture), and for an installed update.
 pub fn notify(title: &str, text: &str) {
     let hwnd = main_hwnd();
     let mut nid = tray_data(hwnd);

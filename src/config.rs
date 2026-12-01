@@ -22,6 +22,21 @@ pub struct Config {
     pub text_history: TextHistory,
     pub scroll_capture: ScrollCapture,
     pub redaction: Redaction,
+    pub update: Update,
+}
+
+/// Self-update from GitHub Releases.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Update {
+    /// Check in the background and install newer versions (applied on the next start).
+    pub auto: bool,
+}
+
+impl Default for Update {
+    fn default() -> Self {
+        Self { auto: true }
+    }
 }
 
 /// M15: check a capture for personal data before sending it.
@@ -457,7 +472,7 @@ pub struct Hotkeys {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { log_level: "info".into(), autostart: false, disabled_hotkeys: Vec::new(), hotkeys: Hotkeys::default(), capture: Capture::default(), save: Save::default(), tools: Tools::default(), history: History::default(), ink: Ink::default(), board: Board::default(), dictation: Dictation::default(), record: Record::default(), clipboard_chip: ClipboardChip::default(), text_history: TextHistory::default(), scroll_capture: ScrollCapture::default(), redaction: Redaction::default() }
+        Self { log_level: "info".into(), autostart: false, disabled_hotkeys: Vec::new(), hotkeys: Hotkeys::default(), capture: Capture::default(), save: Save::default(), tools: Tools::default(), history: History::default(), ink: Ink::default(), board: Board::default(), dictation: Dictation::default(), record: Record::default(), clipboard_chip: ClipboardChip::default(), text_history: TextHistory::default(), scroll_capture: ScrollCapture::default(), redaction: Redaction::default(), update: Update::default() }
     }
 }
 
@@ -618,6 +633,11 @@ ip = true
 card = true
 token = true
 url_secret = true
+
+# Updates from GitHub Releases (the only thing Shelf uses the network for)
+[update]
+# Check in the background and install newer versions; they start working after a restart
+auto = true
 "##;
 
 pub fn app_dir() -> PathBuf {

@@ -66,7 +66,10 @@ const fn f(page: &'static str, section: &'static str, key: &'static str, label: 
     Field { page, section, key, label, kind }
 }
 
-pub const PAGES: [&str; 9] = ["Общие", "Хоткеи", "Захват", "Инструменты", "Рисование", "Диктовка", "Запись", "Буфер", "Приватность"];
+/// Page with the update controls (the window adds a status text and a button to it).
+pub const UPDATE_PAGE: &str = "Обновления";
+
+pub const PAGES: [&str; 10] = ["Общие", "Хоткеи", "Захват", "Инструменты", "Рисование", "Диктовка", "Запись", "Буфер", "Приватность", UPDATE_PAGE];
 
 pub const FIELDS: &[Field] = &[
     f("Общие", "", "autostart", "Запускать вместе с Windows", Kind::Bool),
@@ -87,7 +90,7 @@ pub const FIELDS: &[Field] = &[
     f("Хоткеи", "dictation", "hold", "Диктовка (удерживать)", Kind::Hotkey),
     f("Хоткеи", "record", "stop", "Остановить запись", Kind::Hotkey),
     f("Хоткеи", "clipboard_chip", "toggle", "Чип буфера вкл/выкл", Kind::Hotkey),
-    f("Хоткеи", "text_history", "picker", "История текста (список)", Kind::Hotkey),
+    f("Хоткеи", "text_history", "picker", "История буфера (текст и картинки)", Kind::Hotkey),
     f("Хоткеи", "text_history", "pause", "История текста: пауза", Kind::Hotkey),
     f("Хоткеи", "scroll_capture", "key", "Длинный скриншот (в режиме выделения)", Kind::CaptureKey),
     f("Хоткеи", "redaction", "key", "Проверка перед отправкой (в режиме выделения)", Kind::CaptureKey),
@@ -133,7 +136,7 @@ pub const FIELDS: &[Field] = &[
     f("Буфер", "clipboard_chip", "show_own", "Показывать для копий из Shelf", Kind::Bool),
     f("Буфер", "clipboard_chip", "ignore_processes", "Не показывать для программ (через запятую)", Kind::List),
     f("Буфер", "text_history", "enabled", "Сохранять историю скопированного текста", Kind::Bool),
-    f("Буфер", "text_history", "replace_win_v", "Заменить буфер Windows: история текста по Win+V", Kind::Bool),
+    f("Буфер", "text_history", "replace_win_v", "Заменить буфер Windows: история (текст и картинки) по Win+V", Kind::Bool),
     f("Буфер", "text_history", "max_items", "История текста: записей", Kind::Int),
     f("Буфер", "text_history", "max_age_days", "История текста: хранить дней (0 — всегда)", Kind::Int),
     f("Буфер", "text_history", "max_entry_kb", "История текста: макс. размер записи, КБ", Kind::Int),
@@ -147,6 +150,7 @@ pub const FIELDS: &[Field] = &[
     f("Приватность", "redaction", "card", "Искать номера карт", Kind::Bool),
     f("Приватность", "redaction", "token", "Искать токены и ключи", Kind::Bool),
     f("Приватность", "redaction", "url_secret", "Искать секреты в ссылках", Kind::Bool),
+    f(UPDATE_PAGE, "update", "auto", "Обновлять автоматически в фоне", Kind::Bool),
 ];
 
 /// Current value of a field from the effective config, as text for the editor.
@@ -219,6 +223,7 @@ pub fn read(c: &config::Config, fl: &Field) -> String {
         ("text_history", "max_age_days") => c.text_history.max_age_days.to_string(),
         ("text_history", "max_entry_kb") => c.text_history.max_entry_kb.to_string(),
         ("text_history", "ignore_processes") => c.text_history.ignore_processes.join(", "),
+        ("update", "auto") => b(c.update.auto),
         ("capture", "magnifier") => b(c.capture.magnifier),
         ("save", "dir") => c.save.dir.clone(),
         ("save", "filename") => c.save.filename.clone(),

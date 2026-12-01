@@ -16,6 +16,7 @@ const ID_PAGES: i32 = 900;
 const ID_SAVE: i32 = 901;
 const ID_OPEN: i32 = 902;
 const ID_CLOSE: i32 = 903;
+const ID_UPDATE: i32 = 904;
 const ID_FIELD: i32 = 1000;
 /// On/off switches next to hotkey fields: `ID_TOGGLE + field index`.
 const ID_TOGGLE: i32 = 3000;
@@ -43,6 +44,9 @@ struct Settings {
     title_font: HFONT,
     controls: Vec<Ctl>,
     font: HFONT,
+    /// Update page: version and state, and the check / restart button.
+    upd_info: HWND,
+    upd_btn: HWND,
 }
 
 /// Index of the page being shown.
@@ -125,10 +129,26 @@ fn refresh() {
             apply_visibility(s);
         }
     });
+    update_changed();
     let mut problems = model::global_conflicts(&cfg.effective());
     problems.extend(FAILED.lock().unwrap().iter().map(|h| format!("{h} занят другой программой")));
     set_status(&problems.join("
 "));
+}
+
+/// The update state changed (or the window is opening): show it on the update page.
+pub fn update_changed() {
+    SETTINGS.with(|s| {
+        let Ok(s) = s.try_borrow() else { return };
+        let Some(s) = s.as_ref() else { return };
+        for (h, text) in [(s.upd_info, crate::update::status_text()), (s.upd_btn, crate::update::button_text().to_string())] {
+            let t = wide(&text);
+            unsafe {
+                let _ = SetWindowTextW(h, PCWSTR(t.as_ptr()));
+                let _ = InvalidateRect(Some(h), None, true);
+            }
+        }
+    });
 }
 
 fn hide(hwnd: HWND) {
@@ -275,7 +295,11 @@ unsafe fn create() {
         let title = child(w!("STATIC"), PAGES[0], WINDOW_STYLE(0), WINDOW_EX_STYLE::default(), x0, m + px(10.0), rc.right - x0 - m, px(32.0), 0);
         SendMessageW(title, WM_SETFONT, Some(WPARAM(title_font.0 as usize)), Some(LPARAM(1)));
         TITLE.store(title.0 as isize, std::sync::atomic::Ordering::Relaxed);
-        SETTINGS.with(|c| *c.borrow_mut() = Some(Settings { hwnd, pages, status, title, title_font, controls, font }));
+        // Update page, under its only switch: what is installed / found, and the button.
+        let uy = head + m + row + px(10.0);
+        let upd_info = child(w!("STATIC"), "", WINDOW_STYLE(0), WINDOW_EX_STYLE::default(), x0, uy, rc.right - x0 - px(28.0), px(64.0), 0);
+        let upd_btn = child(w!("BUTTON"), "Проверить обновления", owner, WINDOW_EX_STYLE::default(), x0, uy + px(76.0), px(220.0), bh, ID_UPDATE);
+        SETTINGS.with(|c| *c.borrow_mut() = Some(Settings { hwnd, pages, status, title, title_font, controls, font, upd_info, upd_btn }));
         SendMessageW(pages, LB_SETCURSEL, Some(WPARAM(0)), None);
         show_page(0);
     }
@@ -333,6 +357,11 @@ fn apply_visibility(s: &Settings) {
         show(c.label, on_page);
         show(c.editor, on_page && !locked);
         show(c.toggle, on_page && !locked);
+    }
+    for h in [s.upd_info, s.upd_btn] {
+        unsafe {
+            let _ = ShowWindow(h, if name == model::UPDATE_PAGE { SW_SHOW } else { SW_HIDE });
+        }
     }
     LOCKED_LABEL.store(locked_label, std::sync::atomic::Ordering::Relaxed);
     unsafe {
@@ -501,6 +530,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     ID_SAVE => save(),
                     ID_OPEN => crate::shell_open(&crate::config::config_path()),
                     ID_CLOSE | 2 /* IDCANCEL: Esc */ => hide(hwnd),
+                    ID_UPDATE => {
+                        if crate::update::ready().is_some() {
+                            crate::update::restart();
+                        } else {
+                            crate::update::check(true);
+                        }
+                    }
                     id if id >= ID_TOGGLE => {
                         if code == BN_CLICKED {
                             let ctl = HWND(lp.0 as _);
@@ -853,15 +889,17 @@ fn draw_item(di: &DRAWITEMSTRUCT) {
             }
             let tr = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: pill.left + 14.0 * s, ..pill };
             text(rt, dw, name, tr, 14.0 * s, if selected { theme::TEXT } else { theme::MUTED }, selected, false);
-        } else if id == ID_SAVE || id == ID_OPEN || id == ID_CLOSE {
+        } else if id == ID_SAVE || id == ID_OPEN || id == ID_CLOSE || id == ID_UPDATE {
             let (bg, fg) = if id == ID_SAVE { (theme::ACCENT, 0xFFFFFF) } else { (theme::FIELD, theme::TEXT) };
             if let Ok(b) = unsafe { rt.CreateSolidColorBrush(&crate::annot::rgba(theme::BG, 1.0), None) } {
                 unsafe { rt.FillRectangle(&r, &b) };
             }
             round_rect(rt, r, 8.0 * s, Some((bg, if selected { 0.75 } else { 1.0 })), if id == ID_SAVE { None } else { Some((theme::BORDER, 1.0)) });
+            let dynamic = editor_text(di.hwndItem);
             let label = match id {
                 ID_SAVE => "Сохранить",
                 ID_OPEN => "Открыть config.toml",
+                ID_UPDATE => dynamic.as_str(),
                 _ => "Закрыть",
             };
             text(rt, dw, label, r, 14.0 * s, fg, id == ID_SAVE, true);

@@ -1,6 +1,6 @@
 [package]
 name = "shelf"
-version = "1.7.0"
+version = "1.8.0"
 edition = "2024"
 
 [dependencies]
@@ -47,6 +47,7 @@ features = [
     "Win32_System_Variant",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
+    "Win32_Networking_WinHttp",
     "Win32_Media_Audio",
     "Win32_Media_KernelStreaming",
     "Win32_Media_MediaFoundation",

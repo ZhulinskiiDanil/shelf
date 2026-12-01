@@ -1,6 +1,6 @@
 # Shelf
 
-A fast, fully offline screenshot tool for Windows 10/11: a Lightshot replacement with a capture shelf, on-screen drawing for calls, OCR, dictation and area recording. No network access, no accounts, no telemetry.
+A fast, offline screenshot tool for Windows 10/11: a Lightshot replacement with a capture shelf, on-screen drawing for calls, OCR, dictation and area recording. No accounts, no telemetry; the only network use is the update check against GitHub Releases, which can be switched off.
 
 - **Capture** — `PrtScrn` freezes all monitors in ~40 ms; select, mark up, then copy, save, copy the path, drag the file out, recognize text or record the area.
 - **Shelf** — a grid of recent captures and copied images; drag files out, copy images, paths or text, pin.
@@ -11,12 +11,13 @@ A fast, fully offline screenshot tool for Windows 10/11: a Lightshot replacement
 - **Long screenshots** — scroll and stitch any area (fixed headers and footers appear once).
 - **Check before sending** — find emails, phones, IPs, card numbers, tokens and secret links in a capture (OCR) and hide them irreversibly.
 - **Clipboard chip** — whatever you copy anywhere (color, link, file, JSON, image, text, code) briefly shows next to the cursor; secrets are masked.
-- **Text history** — every copied text, searchable from a Win+V-style picker; pinned entries can be templates with `{fields}`. Stored encrypted (DPAPI).
+- **Clipboard history** — every copied text and image (plus your captures and recordings) in a Win+V-style picker with thumbnails; text is searchable, pinned entries can be templates with `{fields}`. Stored encrypted (DPAPI).
 
 ## Install
 
 Shelf is a single portable executable with no dependencies. Download the latest `shelf.exe` from [Releases](https://github.com/ZhulinskiiDanil/shelf/releases) and run it; it lives in the system tray. Starting a newer build replaces the running one.
 
+- Updates: Shelf checks GitHub Releases in the background (30 s after start, then every 6 hours), downloads a newer `shelf.exe`, verifies its SHA-256 and replaces itself; the new version runs after a restart (tray → **Restart**, or Settings → **Обновления**, where you can also check by hand). Switch it off with `[update] auto = false`. Nothing but the request itself is sent.
 - Settings: tray → **Settings…** (or edit `%APPDATA%\Shelf\config.toml`; changes apply on save).
 - History: `%APPDATA%\Shelf\history\`. Log with timing metrics: `%APPDATA%\Shelf\logs\shelf.log`.
 - Dictation needs a ggml Whisper model you download yourself (the tray menu explains where to get it and where to put it).
@@ -43,7 +44,7 @@ All hotkeys are defaults and can be changed in Settings, which also reports conf
 | Hold `Ctrl+Alt+V` | Dictation: record while held, text to the clipboard on release | `dictation.hold` |
 | `Ctrl+Alt+R` | Stop area recording (a small bar under the recorded area also has pause / resume and stop buttons) | `record.stop` |
 | `Ctrl+Alt+X` | Toggle the clipboard chip (what was just copied, shown next to the cursor; a copied folder path stays put — click it to open the folder) | `clipboard_chip.toggle` |
-| `Ctrl+Shift+V` | Text history picker (type to filter, `Enter` pastes, `Shift+Enter` copies, `Ctrl+P` pins, `Del` deletes). With `text_history.replace_win_v = true` it opens on `Win+V` instead of the Windows clipboard history | `text_history.picker` |
+| `Ctrl+Shift+V` | Clipboard history picker: copied text and images (type to filter, `Enter` pastes, `Shift+Enter` copies, `Ctrl+P` pins, `Del` deletes). With `text_history.replace_win_v = true` it opens on `Win+V` instead of the Windows clipboard history | `text_history.picker` |
 | `Ctrl+Alt+P` | Pause / resume text history | `text_history.pause` |
 | `Ctrl+Alt+H` | After a background warning: replace the copied image with the redacted one | `redaction.hide_hotkey` |
 
