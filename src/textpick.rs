@@ -121,6 +121,11 @@ struct Picker {
     top: usize,
     mode: Mode,
     visible: bool,
+    /// Where the left button went down on a row: a move past a few pixels drags the row
+    /// out, a release in place picks it.
+    press: Option<(i32, i32, usize)>,
+    /// A row is being dragged out: losing focus must not close the picker.
+    dragging: bool,
 }
 
 thread_local! {
@@ -159,6 +164,8 @@ pub fn init() {
             top: 0,
             mode: Mode::List,
             visible: false,
+            press: None,
+            dragging: false,
         };
         PICK.with(|c| *c.borrow_mut() = Some(p));
         // Warm up the render target and fonts while hidden, so the first open is instant.
@@ -231,6 +238,7 @@ impl Picker {
 
     fn hide(&mut self) {
         self.visible = false;
+        self.press = None;
         // Free GPU bitmaps; thumbnails reload quickly from disk.
         self.thumbs.clear();
         unsafe {
@@ -527,7 +535,7 @@ impl Picker {
                         y += rh;
                     }
                     if let (Some(f), Some(d)) = (&f11, &dim) {
-                        crate::ui::hint(&rt, &self.dw, f, "Enter — вставить · Shift+Enter — в буфер · Ctrl+P — закрепить · Del — удалить", D2D_RECT_F { left: pad, top: h - 22.0 * s, right: w, bottom: h }, d);
+                        crate::ui::hint(&rt, &self.dw, f, "Enter — вставить · перетащите наружу · Ctrl+P — закрепить · Del — удалить", D2D_RECT_F { left: pad, top: h - 22.0 * s, right: w, bottom: h }, d);
                     }
                 }
                 Mode::Form { template, fields, cur } => {
@@ -570,7 +578,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_ERASEBKGND => LRESULT(1),
             WM_ACTIVATE => {
                 if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                    with(|p| p.hide());
+                    with(|p| {
+                        if !p.dragging {
+                            p.hide();
+                        }
+                    });
                 }
                 LRESULT(0)
             }
@@ -589,12 +601,48 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 LRESULT(0)
             }
+            WM_LBUTTONDOWN => {
+                let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
+                let pressed = with(|p| match (&p.mode, p.row_at(y)) {
+                    (Mode::List, Some(i)) => {
+                        p.sel = i;
+                        p.press = Some((x, y, i));
+                        p.render();
+                        true
+                    }
+                    _ => false,
+                });
+                if pressed == Some(true) {
+                    SetCapture(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
+                let item = with(|p| match p.press {
+                    Some((px, py, i)) if (x - px).abs() > 4 || (y - py).abs() > 4 => {
+                        p.press = None;
+                        p.items.get(i).cloned()
+                    }
+                    _ => None,
+                })
+                .flatten();
+                if let Some(item) = item {
+                    let _ = ReleaseCapture();
+                    drag_out(hwnd, &item);
+                }
+                LRESULT(0)
+            }
             WM_LBUTTONUP => {
+                let _ = ReleaseCapture();
                 let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
                 with(|p| {
-                    if let (Mode::List, Some(i)) = (&p.mode, p.row_at(y)) {
-                        p.sel = i;
-                        p.choose(true);
+                    // Only a click that started on the same row picks it (not the end of a drag).
+                    if let (Some((_, _, i)), Some(j)) = (p.press.take(), p.row_at(y)) {
+                        if i == j {
+                            p.sel = i;
+                            p.choose(true);
+                        }
                     }
                 });
                 LRESULT(0)
@@ -608,6 +656,37 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
+}
+
+/// Drags a row out of the picker: text as text, images and recordings as files (a chat
+/// attaches them, Explorer copies them). The picker hides while the item is dragged so it
+/// does not cover the target; a cancelled drag brings it back. Runs outside the picker
+/// borrow: the drag loop pumps messages.
+fn drag_out(hwnd: HWND, item: &Item) {
+    with(|p| p.dragging = true);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    let dropped = match item {
+        Item::Text(e) => crate::dragdrop::drag_text(&e.text),
+        Item::Image(e) => crate::dragdrop::drag_files(&[history::path_of(&e.file)], None, false),
+    };
+    with(|p| {
+        p.dragging = false;
+        if dropped {
+            if let Item::Text(e) = item {
+                texthist::touch(&e.text);
+            }
+            p.hide();
+        } else {
+            p.visible = true;
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNA);
+                crate::overlay::force_foreground(hwnd);
+            }
+            p.render();
+        }
+    });
 }
 
 #[cfg(test)]

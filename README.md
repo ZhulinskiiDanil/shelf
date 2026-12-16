@@ -44,7 +44,7 @@ All hotkeys are defaults and can be changed in Settings, which also reports conf
 | Hold `Ctrl+Alt+V` | Dictation: record while held, text to the clipboard on release | `dictation.hold` |
 | `Ctrl+Alt+R` | Stop area recording (a small bar under the recorded area also has pause / resume and stop buttons) | `record.stop` |
 | `Ctrl+Alt+X` | Toggle the clipboard chip (what was just copied, shown next to the cursor; a copied folder path stays put — click it to open the folder) | `clipboard_chip.toggle` |
-| `Ctrl+Shift+V` | Clipboard history picker: copied text and images (type to filter, `Enter` pastes, `Shift+Enter` copies, `Ctrl+P` pins, `Del` deletes). With `text_history.replace_win_v = true` it opens on `Win+V` instead of the Windows clipboard history | `text_history.picker` |
+| `Ctrl+Shift+V` | Clipboard history picker: copied text and images (type to filter, `Enter` or click pastes, `Shift+Enter` copies, drag a row out to drop text or the file anywhere, `Ctrl+P` pins, `Del` deletes). With `text_history.replace_win_v = true` it opens on `Win+V` instead of the Windows clipboard history | `text_history.picker` |
 | `Ctrl+Alt+P` | Pause / resume text history | `text_history.pause` |
 | `Ctrl+Alt+H` | After a background warning: replace the copied image with the redacted one | `redaction.hide_hotkey` |
 
