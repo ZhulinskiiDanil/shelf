@@ -425,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "shelf"
-version = "1.8.1"
+version = "1.8.2"
 dependencies = [
  "embed-resource",
  "gif",

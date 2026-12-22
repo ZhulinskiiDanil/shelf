@@ -10,7 +10,7 @@ A fast, offline screenshot tool for Windows 10/11: a Lightshot replacement with 
 - **Recording** — any area to MP4 with system sound and/or microphone, automatically shrunk to fit Discord's 10 MB limit (or as a GIF) and copied as a file — `Ctrl+V` in a chat attaches it.
 - **Long screenshots** — scroll and stitch any area (fixed headers and footers appear once).
 - **Check before sending** — find emails, phones, IPs, card numbers, tokens and secret links in a capture (OCR) and hide them irreversibly.
-- **Clipboard chip** — whatever you copy anywhere (color, link, file, JSON, image, text, code) briefly shows next to the cursor; secrets are masked.
+- **Clipboard chip** — whatever you copy anywhere briefly shows next to the cursor as a tiny comment-style pin with one letter for its kind (T text, I image, F files, L link, J JSON, C code; a colour fills the pin). `clipboard_chip.style = "full"` shows a preview instead (colour, link, file, JSON, image, text, code); secrets are masked.
 - **Clipboard history** — every copied text and image (plus your captures and recordings) in a Win+V-style picker with thumbnails; text is searchable, pinned entries can be templates with `{fields}`. Stored encrypted (DPAPI).
 
 ## Install

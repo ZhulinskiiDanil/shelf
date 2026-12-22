@@ -593,11 +593,97 @@ fn chip_lines(c: &crate::chip::Content) -> Vec<ChipLine> {
     }
 }
 
+/// The pin's letter for what was copied; `None` for messages, which keep the full chip.
+/// A colour has no letter: the pin is filled with the colour itself.
+fn pin_letter(c: &Content) -> Option<&'static str> {
+    Some(match c {
+        Content::Text { .. } => "T",
+        Content::Picture { .. } => "I",
+        Content::Files { .. } => "F",
+        Content::Url { .. } => "L",
+        Content::Json { .. } => "J",
+        Content::Code { .. } => "C",
+        Content::Secret { .. } | Content::Locked => "•",
+        Content::Color { .. } => "",
+        Content::Notice(_) => return None,
+    })
+}
+
+/// A Figma-style comment pin: a circle with a sharp bottom-left corner pointing at the
+/// cursor, a white rim and one letter. Returns where the window must go.
+unsafe fn draw_pin(dc: &ID2D1DeviceContext, res: &annot::Res, c: &ChipState, letter: &str, s: f32, alpha: f32) -> Rect {
+    unsafe {
+        let d = (22.0 * s).round();
+        let rim = (1.5 * s).max(1.0);
+        let m = rim.ceil() + 1.0;
+        let size = (d + 2.0 * m).ceil() as i32;
+        // Up and to the right of the hotspot: the arrow cursor itself goes down-right.
+        let mons = crate::capture::monitors();
+        let mon = mons.iter().map(|m| m.0).find(|r| r.contains(c.at.0, c.at.1)).unwrap_or(Rect::new(c.at.0 - 800, c.at.1 - 600, c.at.0 + 800, c.at.1 + 600));
+        let gap = (4.0 * s) as i32;
+        let x = (c.at.0 + gap).min(mon.r - size).max(mon.l);
+        let y = (c.at.1 - gap - size).max(mon.t).min(mon.b - size);
+        let (l, t) = (m, m);
+        let r = d / 2.0;
+        let Ok(path) = dc.GetFactory().and_then(|f| f.CreatePathGeometry()) else { return Rect::new(x, y, x + size, y + size) };
+        if let Ok(sink) = path.Open() {
+            let arc = |px: f32, py: f32| D2D1_ARC_SEGMENT { point: Vector2::new(px, py), size: D2D_SIZE_F { width: r, height: r }, rotationAngle: 0.0, sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE, arcSize: D2D1_ARC_SIZE_SMALL };
+            sink.BeginFigure(Vector2::new(l, t + d), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(Vector2::new(l, t + r));
+            sink.AddArc(&arc(l + r, t));
+            sink.AddArc(&arc(l + d, t + r));
+            sink.AddArc(&arc(l + r, t + d));
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+        }
+        let brush = |col: u32, a: f32| dc.CreateSolidColorBrush(&annot::rgba(col, a * alpha), None).ok();
+        let fill = match &c.content {
+            Content::Color { rgba, .. } => ((rgba[0] as u32) << 16 | (rgba[1] as u32) << 8 | rgba[2] as u32, rgba[3] as f32 / 255.0),
+            _ => (0x2F8CFF, 1.0),
+        };
+        // Soft shadow, so a white rim still reads on white pages.
+        if let Some(b) = brush(0x000000, 0.22) {
+            let mut tf = windows_numerics::Matrix3x2::default();
+            dc.GetTransform(&mut tf);
+            let mut down = tf;
+            down.M32 += 1.0 * s;
+            dc.SetTransform(&down);
+            dc.FillGeometry(&path, &b, None);
+            dc.DrawGeometry(&path, &b, rim, None);
+            dc.SetTransform(&tf);
+        }
+        if let (Some(bg), Some(f), Some(edge)) = (brush(0xFFFFFF, 1.0), brush(fill.0, fill.1), brush(0xFFFFFF, 1.0)) {
+            // Translucent colours over white, so they still look like a colour.
+            if fill.1 < 1.0 {
+                dc.FillGeometry(&path, &bg, None);
+            }
+            dc.FillGeometry(&path, &f, None);
+            dc.DrawGeometry(&path, &edge, rim, None);
+        }
+        if !letter.is_empty() {
+            if let Ok(fmt) = res.dw.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.5 * s, w!("")) {
+                let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                let t16: Vec<u16> = letter.encode_utf16().collect();
+                if let Some(b) = brush(0xFFFFFF, 1.0) {
+                    dc.DrawText(&t16, &fmt, &D2D_RECT_F { left: l, top: t, right: l + d, bottom: t + d }, &b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                }
+            }
+        }
+        Rect::new(x, y, x + size, y + size)
+    }
+}
+
 /// Lays the chip out next to `c.at` (flipped/clamped to stay on that monitor), draws it at
 /// the target's origin and returns where the window must go. `s` is the monitor scale.
 unsafe fn draw_chip(dc: &ID2D1DeviceContext, res: &annot::Res, c: &mut ChipState, s: f32, alpha: f32) -> Rect {
     use crate::chip::Content;
     unsafe {
+        if crate::config::current().clipboard_chip.style != "full" {
+            if let Some(letter) = pin_letter(&c.content) {
+                return draw_pin(dc, res, c, letter, s, alpha);
+            }
+        }
         let pad = 10.0 * s;
         let gap = 10.0 * s;
         let max_text_w = 320.0 * s;
@@ -707,5 +793,76 @@ mod tests {
         assert_eq!(plural(22, "файл", "файла", "файлов"), "22 файла");
         assert_eq!(human_size(512), "512 Б");
         assert_eq!(human_size(1536), "1.5 КБ");
+    }
+
+    #[test]
+    fn pin_letters() {
+        assert_eq!(pin_letter(&Content::Text { preview: String::new(), stats: String::new() }), Some("T"));
+        assert_eq!(pin_letter(&Content::Picture { thumb: Image { w: 1, h: 1, bgra: vec![0; 4] }, w: 1, h: 1 }), Some("I"));
+        assert_eq!(pin_letter(&Content::Url { domain: String::new(), rest: String::new() }), Some("L"));
+        assert_eq!(pin_letter(&Content::Color { rgba: [0; 4], text: String::new() }), Some(""));
+        // Messages (hotkey feedback, warnings) keep the full chip.
+        assert_eq!(pin_letter(&Content::Notice("x".into())), None);
+    }
+
+    /// Draws every pin kind on a light and a dark strip into a PNG to look at:
+    /// `SHELF_PIN_PNG=path cargo test --release -- --ignored pin_preview`.
+    #[test]
+    #[ignore]
+    fn pin_preview() {
+        use windows::Win32::Graphics::Imaging::*;
+        use windows::Win32::System::Com::*;
+        let out = std::env::var("SHELF_PIN_PNG").expect("SHELF_PIN_PNG");
+        let kinds = [
+            Content::Text { preview: String::new(), stats: String::new() },
+            Content::Picture { thumb: Image { w: 1, h: 1, bgra: vec![0; 4] }, w: 1, h: 1 },
+            Content::Files { icon: None, name: String::new(), detail: String::new(), open: None },
+            Content::Url { domain: String::new(), rest: String::new() },
+            Content::Json { title: String::new(), keys: String::new() },
+            Content::Code { lines: Vec::new(), more: String::new() },
+            Content::Secret { masked: String::new() },
+            Content::Color { rgba: [230, 70, 90, 255], text: String::new() },
+            Content::Color { rgba: [40, 200, 120, 128], text: String::new() },
+        ];
+        let s = 3.0f32;
+        let cell = (36.0 * s) as i32;
+        let (w, h) = (cell * kinds.len() as i32, cell * 2);
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).unwrap();
+            let res = annot::Res::new(&factory);
+            let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+            let bmp = wic.CreateBitmap(w as u32, h as u32, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad).unwrap();
+            let props = D2D1_RENDER_TARGET_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0, ..Default::default() };
+            let rt = factory.CreateWicBitmapRenderTarget(&bmp, &props).unwrap();
+            let dc: ID2D1DeviceContext = windows::core::Interface::cast(&rt).unwrap();
+            dc.BeginDraw();
+            dc.Clear(Some(&annot::rgba(0xFFFFFF, 1.0)));
+            let dark = dc.CreateSolidColorBrush(&annot::rgba(0x1E1E1E, 1.0), None).unwrap();
+            dc.FillRectangle(&D2D_RECT_F { left: 0.0, top: cell as f32, right: w as f32, bottom: h as f32 }, &dark);
+            for row in 0..2 {
+                for (i, k) in kinds.iter().enumerate() {
+                    let st = ChipState { content: match k {
+                        Content::Text { .. } => Content::Text { preview: String::new(), stats: String::new() },
+                        Content::Picture { .. } => Content::Picture { thumb: Image { w: 1, h: 1, bgra: vec![0; 4] }, w: 1, h: 1 },
+                        Content::Files { .. } => Content::Files { icon: None, name: String::new(), detail: String::new(), open: None },
+                        Content::Url { .. } => Content::Url { domain: String::new(), rest: String::new() },
+                        Content::Json { .. } => Content::Json { title: String::new(), keys: String::new() },
+                        Content::Code { .. } => Content::Code { lines: Vec::new(), more: String::new() },
+                        Content::Secret { .. } => Content::Secret { masked: String::new() },
+                        Content::Color { rgba, .. } => Content::Color { rgba: *rgba, text: String::new() },
+                        _ => unreachable!(),
+                    }, at: (500, 500), fade_start: None, bmp: None, offset: None };
+                    let off = (i as f32 * cell as f32 + 6.0 * s, row as f32 * cell as f32 + 6.0 * s);
+                    dc.SetTransform(&windows_numerics::Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: off.0, M32: off.1 });
+                    draw_pin(&dc, &res, &st, pin_letter(k).unwrap(), s, 1.0);
+                }
+            }
+            dc.EndDraw(None, None).unwrap();
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            bmp.CopyPixels(std::ptr::null(), w as u32 * 4, &mut px).unwrap();
+            let img = Image { w: w as u32, h: h as u32, bgra: px };
+            std::fs::write(&out, crate::imageio::encode_png(&img, png::Compression::Fast)).unwrap();
+        }
     }
 }

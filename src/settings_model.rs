@@ -40,6 +40,7 @@ const KEEP_MODS: Kind = Kind::Enum(&[("Shift", "Shift"), ("Ctrl", "Ctrl"), ("Alt
 const LANGUAGES: Kind = Kind::Enum(&[("auto", "Определять автоматически"), ("ru", "Русский"), ("en", "Английский")]);
 const AUDIO: Kind = Kind::Enum(&[("system", "Системный звук"), ("mic", "Микрофон"), ("both", "Система и микрофон"), ("none", "Без звука")]);
 const FORMATS: Kind = Kind::Enum(&[("mp4", "MP4"), ("gif", "GIF (без звука)")]);
+const CHIP_STYLES: Kind = Kind::Enum(&[("pin", "Метка с буквой (T — текст, I — картинка…)"), ("full", "Подробная подсказка")]);
 const REDACT_STYLES: Kind = Kind::Enum(&[("fill", "Заливка"), ("pixelate", "Пикселизация"), ("blur", "Размытие")]);
 
 /// "section.key" as used in `disabled_hotkeys`.
@@ -131,6 +132,7 @@ pub const FIELDS: &[Field] = &[
     f("Запись", "record", "max_mb", "Сжимать до, МБ (0 — без лимита)", Kind::Float),
     f("Запись", "record", "format", "Формат", FORMATS),
     f("Буфер", "clipboard_chip", "enabled", "Показывать чип при копировании", Kind::Bool),
+    f("Буфер", "clipboard_chip", "style", "Вид чипа", CHIP_STYLES),
     f("Буфер", "clipboard_chip", "duration_ms", "Сколько показывать, мс", Kind::Int),
     f("Буфер", "clipboard_chip", "fade_ms", "Затухание, мс (0 — без него)", Kind::Int),
     f("Буфер", "clipboard_chip", "show_own", "Показывать для копий из Shelf", Kind::Bool),
@@ -192,6 +194,7 @@ pub fn read(c: &config::Config, fl: &Field) -> String {
         ("record", "max_mb") => c.record.max_mb.to_string(),
         ("record", "format") => c.record.format.clone(),
         ("clipboard_chip", "enabled") => b(c.clipboard_chip.enabled),
+        ("clipboard_chip", "style") => c.clipboard_chip.style.clone(),
         ("clipboard_chip", "toggle") => c.clipboard_chip.toggle.clone(),
         ("clipboard_chip", "duration_ms") => c.clipboard_chip.duration_ms.to_string(),
         ("clipboard_chip", "fade_ms") => c.clipboard_chip.fade_ms.to_string(),

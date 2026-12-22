@@ -169,6 +169,9 @@ pub struct ClipboardChip {
     pub show_own: bool,
     /// Executable names (e.g. "KeePass.exe") whose copies never show a chip.
     pub ignore_processes: Vec<String>,
+    /// "pin": a tiny comment-style pin with one letter for the kind (T text, I image…);
+    /// "full": the detailed chip with a preview.
+    pub style: String,
 }
 
 impl Default for ClipboardChip {
@@ -180,6 +183,7 @@ impl Default for ClipboardChip {
             fade_ms: 0,
             show_own: true,
             ignore_processes: ["KeePass.exe", "KeePassXC.exe", "1Password.exe", "Bitwarden.exe"].map(String::from).to_vec(),
+            style: "pin".into(),
         }
     }
 }
@@ -580,6 +584,9 @@ format = "mp4"
 # A short chip next to the cursor showing what was just copied (in any app)
 [clipboard_chip]
 enabled = true
+# pin: a tiny pin with a letter for what was copied (T text, I image, F files, L link…);
+# full: a chip with a preview
+style = "pin"
 # Turn the chip on/off
 toggle = "Ctrl+Alt+X"
 duration_ms = 1200
